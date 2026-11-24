@@ -1703,9 +1703,15 @@ inline typename delegate_partitioned_graph<Allocator>::vertex_iterator
 delegate_partitioned_graph<Allocator>::vertices_end() const {
   // TODO:  Would better to stor the end, instead of recomputing each time...
   size_t last_index    = m_owned_info.empty() ? 0 : m_owned_info.size() - 1;
-  auto   itr_to_return = vertex_iterator(last_index, this);
-  while (locator_to_label(*itr_to_return) > m_global_max_vertex) {
-    --itr_to_return;
+  // katric: stop at index 0. A rank whose first label (its rank) exceeds the max vertex (more ranks than vertices)
+  // owns no vertex; the loop below used to step below index 0 (assert, or unsigned wrap-around without asserts).
+  while (last_index > 0 &&
+         locator_to_label(*vertex_iterator(last_index, this)) > m_global_max_vertex) {
+    --last_index;
+  }
+  auto itr_to_return = vertex_iterator(last_index, this);
+  if (locator_to_label(*itr_to_return) > m_global_max_vertex) {
+    return itr_to_return;  // katric: no owned vertex, empty range [0, 0)
   }
   // This approach has a bug if last/largest vertex is zero degree
   // while(last_index > 1 && (m_owned_info[last_index-1].low_csr_idx ==
