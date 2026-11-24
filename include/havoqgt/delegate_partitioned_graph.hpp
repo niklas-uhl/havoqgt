@@ -17,6 +17,7 @@
 #include <boost/interprocess/containers/map.hpp>
 #include <boost/interprocess/containers/vector.hpp>
 #include <boost/interprocess/allocators/allocator.hpp>
+#include <boost/interprocess/offset_ptr.hpp> // katric: newer Boost no longer includes it transitively
 
 #include <havoqgt/mpi.hpp>
 #include <havoqgt/utilities.hpp>
