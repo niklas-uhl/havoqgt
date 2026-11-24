@@ -95,7 +95,7 @@ class comm_exchanger {
           size_t send_size = m_vec_send[recv_rank].size() * sizeof(MSG);
           if (send_size > 0) {
             MPI_Request req;
-            CHK_MPI(MPI_Isend((void *)&(m_vec_send[recv_rank][0]), send_size,
+            CHK_MPI(MPI_Isend((void *)m_vec_send[recv_rank].data(), send_size,
                               MPI_BYTE, recv_rank, 2 * m_tag + 1, m_comm,
                               &req));
             vec_req_isend_data.push_back(req);
@@ -130,7 +130,7 @@ class comm_exchanger {
 
     // Wait on all my sends
     if (!vec_req_isend_data.empty()) {
-      CHK_MPI(MPI_Waitall(vec_req_isend_data.size(), &(vec_req_isend_data[0]),
+      CHK_MPI(MPI_Waitall(vec_req_isend_data.size(), vec_req_isend_data.data(),
                           MPI_STATUS_IGNORE));
     }
 

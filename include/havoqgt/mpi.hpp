@@ -132,7 +132,7 @@ T mpi_all_reduce(T in_d, Op in_op, MPI_Comm mpi_comm) {
 
 template <typename Vec, typename Op>
 void mpi_all_reduce_inplace(Vec& vec, Op in_op, MPI_Comm mpi_comm) {
-  CHK_MPI(MPI_Allreduce(MPI_IN_PLACE, &(vec[0]), vec.size(),
+  CHK_MPI(MPI_Allreduce(MPI_IN_PLACE, vec.data(), vec.size(),
                         mpi_typeof(typename Vec::value_type()),
                         mpi_typeof(in_op), mpi_comm));
 }
@@ -141,8 +141,8 @@ template <typename T, typename Op>
 void mpi_all_reduce(std::vector<T>& in_vec, std::vector<T>& out_vec, Op in_op,
                     MPI_Comm mpi_comm) {
   out_vec.resize(in_vec.size());
-  CHK_MPI(MPI_Allreduce(&(in_vec[0]), &(out_vec[0]), in_vec.size(),
-                        mpi_typeof(in_vec[0]), mpi_typeof(in_op), mpi_comm));
+  CHK_MPI(MPI_Allreduce(in_vec.data(), out_vec.data(), in_vec.size(),
+                        mpi_typeof(T()), mpi_typeof(in_op), mpi_comm));
 }
 
 // template <typename T, typename Partitioner>
@@ -166,14 +166,14 @@ void mpi_all_to_all(std::vector<T>& in_vec, std::vector<int>& in_sendcnts,
   CHK_MPI(MPI_Comm_size(mpi_comm, &mpi_size));
   CHK_MPI(MPI_Comm_rank(mpi_comm, &mpi_rank));
 
-  void* send_vec  = in_vec.size() > 0 ? (void*)&in_vec[0] : NULL;
-  int*  send_cnts = in_sendcnts.size() > 0 ? &in_sendcnts[0] : NULL;
+  void* send_vec  = in_vec.size() > 0 ? (void*)in_vec.data() : NULL;
+  int*  send_cnts = in_sendcnts.size() > 0 ? in_sendcnts.data() : NULL;
 
   //
   // Exchange send counts
   out_recvcnts.resize(mpi_size);
   CHK_MPI(MPI_Alltoall((void*)send_cnts, sizeof(int), MPI_BYTE,
-                       (void*)&(out_recvcnts[0]), sizeof(int), MPI_BYTE,
+                       (void*)out_recvcnts.data(), sizeof(int), MPI_BYTE,
                        mpi_comm));
 
   //
@@ -190,9 +190,9 @@ void mpi_all_to_all(std::vector<T>& in_vec, std::vector<int>& in_sendcnts,
 
   out_vec.resize(std::accumulate(out_recvcnts.begin(), out_recvcnts.end(), 0));
 
-  int* send_displs = sdispls.size() > 0 ? &sdispls[0] : NULL;
+  int* send_displs = sdispls.size() > 0 ? sdispls.data() : NULL;
   CHK_MPI(MPI_Alltoallv(send_vec, send_cnts, send_displs, mpi_typeof(T()),
-                        &(out_vec[0]), &(out_recvcnts[0]), &(rdispls[0]),
+                        out_vec.data(), out_recvcnts.data(), rdispls.data(),
                         mpi_typeof(T()), mpi_comm));
 }
 
@@ -309,8 +309,8 @@ void mpi_all_to_all_better(std::vector<T>& in_vec, std::vector<T>& out_vec,
   }
 
   // exchange send counts
-  CHK_MPI(MPI_Alltoall((void*)&(send_counts[0]), sizeof(int), MPI_BYTE,
-                       (void*)&(recv_counts[0]), sizeof(int), MPI_BYTE,
+  CHK_MPI(MPI_Alltoall((void*)send_counts.data(), sizeof(int), MPI_BYTE,
+                       (void*)recv_counts.data(), sizeof(int), MPI_BYTE,
                        mpi_comm));
 
   // Allocate recv vector
@@ -324,10 +324,10 @@ void mpi_all_to_all_better(std::vector<T>& in_vec, std::vector<T>& out_vec,
   }
 
   // perform actual alltoallv
-  void* send_ptr = in_vec.empty() ? NULL : (void*)&(in_vec[0]);
-  void* recv_ptr = out_vec.empty() ? NULL : (void*)&(out_vec[0]);
-  CHK_MPI(MPI_Alltoallv(send_ptr, &(send_counts[0]), &(send_disps[0]), MPI_BYTE,
-                        recv_ptr, &(recv_counts[0]), &(recv_disps[0]), MPI_BYTE,
+  void* send_ptr = in_vec.empty() ? NULL : (void*)in_vec.data();
+  void* recv_ptr = out_vec.empty() ? NULL : (void*)out_vec.data();
+  CHK_MPI(MPI_Alltoallv(send_ptr, send_counts.data(), send_disps.data(), MPI_BYTE,
+                        recv_ptr, recv_counts.data(), recv_disps.data(), MPI_BYTE,
                         mpi_comm));
 }
 
@@ -338,7 +338,7 @@ void mpi_all_gather(T _t, std::vector<T>& out_p_vec, MPI_Comm mpi_comm) {
   CHK_MPI(MPI_Comm_size(mpi_comm, &mpi_size));
 
   out_p_vec.resize(mpi_size);
-  CHK_MPI(MPI_Allgather(&_t, sizeof(_t), MPI_BYTE, &(out_p_vec[0]), sizeof(_t),
+  CHK_MPI(MPI_Allgather(&_t, sizeof(_t), MPI_BYTE, out_p_vec.data(), sizeof(_t),
                         MPI_BYTE, mpi_comm));
 }
 
@@ -369,10 +369,10 @@ void mpi_all_gather(std::vector<T>& in_send, std::vector<T>& out_recv_gather,
       recv_disps[i] -= recv_counts[i];  // set to 0 offset
     }
 
-    void* send_buff = in_send.size() == 0 ? NULL : &(in_send[0]);
+    void* send_buff = in_send.size() == 0 ? NULL : in_send.data();
     CHK_MPI(MPI_Allgatherv(send_buff, my_size, mpi_typeof(T()),
-                           &(out_recv_gather[0]), &(recv_counts[0]),
-                           &(recv_disps[0]), mpi_typeof(T()), mpi_comm));
+                           out_recv_gather.data(), recv_counts.data(),
+                           recv_disps.data(), mpi_typeof(T()), mpi_comm));
   }
 }
 
@@ -402,8 +402,8 @@ void mpi_all_to_all(std::vector<std::vector<T> >& in_p_vec,
     per_rank_send_counts[i] = in_p_vec[i].size();
   }
 
-  CHK_MPI(MPI_Alltoall(&(per_rank_send_counts[0]), 1, mpi_typeof(size_t()),
-                       &(per_rank_recv_counts[0]), 1, mpi_typeof(size_t()),
+  CHK_MPI(MPI_Alltoall(per_rank_send_counts.data(), 1, mpi_typeof(size_t()),
+                       per_rank_recv_counts.data(), 1, mpi_typeof(size_t()),
                        mpi_comm));
   // Allocate recv memory
   out_p_vec.resize(mpi_size);
@@ -447,10 +447,10 @@ void mpi_all_to_all(std::vector<std::vector<T> >& in_p_vec,
     MPI_Request request[2];
     int         send_to_rank   = (mpi_rank + i) % mpi_size;
     int         recv_from_rank = (mpi_rank - i + mpi_size) % mpi_size;
-    CHK_MPI(MPI_Isend(&(in_p_vec[send_to_rank][0]),
+    CHK_MPI(MPI_Isend(in_p_vec[send_to_rank].data(),
                       (in_p_vec[send_to_rank].size() * sizeof(T)), MPI_BYTE,
                       send_to_rank, 0, mpi_comm, &(request[0])));
-    CHK_MPI(MPI_Irecv(&(out_p_vec[recv_from_rank][0]),
+    CHK_MPI(MPI_Irecv(out_p_vec[recv_from_rank].data(),
                       (out_p_vec[recv_from_rank].size() * sizeof(T)), MPI_BYTE,
                       recv_from_rank, 0, mpi_comm, &(request[1])));
     CHK_MPI(MPI_Waitall(2, request, MPI_STATUSES_IGNORE));

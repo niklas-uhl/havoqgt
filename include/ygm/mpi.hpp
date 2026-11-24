@@ -104,7 +104,7 @@ class comm {
       vec_data.resize(size);
     }
     chk_ret(
-        MPI_Bcast(&(vec_data[0]), sizeof(T) * size, MPI_BYTE, root, m_comm));
+        MPI_Bcast(vec_data.data(), sizeof(T) * size, MPI_BYTE, root, m_comm));
   }
 
  private:
