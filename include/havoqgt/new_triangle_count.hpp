@@ -582,8 +582,16 @@ class lazy_flat_map {
   std::vector<data> m_data;
 };
 
+/// katric: new_triangle_count split into the orientation (directed 2-core) and the count, so that they can be timed
+/// apart. `print_stats` guards only the diagnostics (allreduces and histograms whose results are printed, nothing
+/// else uses them); new_triangle_count() keeps them on, as published.
 template <typename TGraph>
-uint64_t new_triangle_count(TGraph& g, const char* deg_output_fname) {
+using directed_core2_data = typename TGraph::template vertex_data<
+    std::map<typename TGraph::vertex_locator, dogr_edge>,
+    std::allocator<std::map<typename TGraph::vertex_locator, dogr_edge>>>;
+
+template <typename TGraph>
+void triangle_count_orient(TGraph& g, directed_core2_data<TGraph>& core2_directed, bool print_stats) {
   typedef TGraph                          graph_type;
   typedef typename TGraph::vertex_locator vertex_locator;
 
@@ -591,22 +599,8 @@ uint64_t new_triangle_count(TGraph& g, const char* deg_output_fname) {
   CHK_MPI(MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank));
   CHK_MPI(MPI_Comm_size(MPI_COMM_WORLD, &mpi_size));
 
-  // std::stringstream fname_sv_partition, fname_wc_partition;
-  // fname_sv_partition << "/p/lscratchf/havoqgtu/wedge_check_experiment/DOD_"
-  // << mpi_rank << "_of_" << mpi_size;
-  // fname_wc_partition <<
-  // "/p/lscratchf/havoqgtu/wedge_check_experiment/wedges_" << mpi_rank <<
-  // "_of_" << mpi_size;
-  //
-  // std::ofstream ofs_sv_partition(fname_sv_partition.str().c_str());
-  // std::ofstream ofs_wc_partition(fname_wc_partition.str().c_str());
-
   //
   // 1)  Calculate 2core degree.   0 degree means that vertex is not in 2core
-  typename graph_type::template vertex_data<
-      /*lazy_flat_map*/ std::map<vertex_locator, dogr_edge>,
-      std::allocator</*lazy_flat_map*/ std::map<vertex_locator, dogr_edge>>>
-      core2_directed(g);
   {
     typename graph_type::template vertex_data<uint32_t,
                                               std::allocator<uint32_t>>
@@ -672,129 +666,140 @@ uint64_t new_triangle_count(TGraph& g, const char* deg_output_fname) {
                 << std::endl;
     }
 
-    uint64_t local_core2_directed_edge_count(0);
-    for (auto vitr = g.vertices_begin(); vitr != g.vertices_end(); ++vitr) {
-      local_core2_directed_edge_count += core2_directed[*vitr].size();
-    }
-
-    uint64_t global_core2_directed_edge_count =
-        comm_world().all_reduce(local_core2_directed_edge_count, MPI_SUM);
-    if (comm_world().rank() == 0) {
-      std::cout << "global_core2_directed_edge_count = "
-                << global_core2_directed_edge_count << std::endl;
-    }
-
-    // for (auto vitr = g.vertices_begin(); vitr != g.vertices_end(); ++vitr) {
-    //    ofs_sv_partition << g.locator_to_label(*vitr);
-    //    for(auto pair : core2_directed[*vitr]) {
-    //      ofs_sv_partition << " " << pair.first;
-    //    }
-    //    ofs_sv_partition << std::endl;
-    //}
-
-    // for (auto vitr = g.vertices_begin(); vitr != g.vertices_end(); ++vitr) {
-    //   std::cout << "Vertex " << g.locator_to_label(*vitr) << " :: ";
-    //     for(auto p : core2_directed[*vitr]) {
-    //       std::cout << p.first << " ";
-    //     }
-    //     std::cout << std::endl;
-    // }
-
-    // Sort Directed 2 core -- lazy
-    MPI_Barrier(MPI_COMM_WORLD);
-    uint64_t local_max_dod(0), local_max_deg(0);
-    start_time = MPI_Wtime();
-    {
+    if (print_stats) {
+      uint64_t local_core2_directed_edge_count(0);
       for (auto vitr = g.vertices_begin(); vitr != g.vertices_end(); ++vitr) {
-        // core2_directed[*vitr].do_sort();
-        local_max_dod =
-            std::max(local_max_dod, uint64_t(core2_directed[*vitr].size()));
-        local_max_deg = std::max(local_max_deg, uint64_t(g.degree(*vitr)));
+        local_core2_directed_edge_count += core2_directed[*vitr].size();
       }
-      for (auto citr = g.controller_begin(); citr != g.controller_end();
-           ++citr) {
-        // core2_directed[*citr].do_sort();
-        local_max_dod =
-            std::max(local_max_dod, uint64_t(core2_directed[*citr].size()));
-        local_max_deg = std::max(local_max_deg, uint64_t(g.degree(*citr)));
+
+      uint64_t global_core2_directed_edge_count =
+          comm_world().all_reduce(local_core2_directed_edge_count, MPI_SUM);
+      if (comm_world().rank() == 0) {
+        std::cout << "global_core2_directed_edge_count = "
+                  << global_core2_directed_edge_count << std::endl;
       }
-    }
-    MPI_Barrier(MPI_COMM_WORLD);
-    end_time = MPI_Wtime();
-    uint64_t global_max_dod =
-        mpi_all_reduce(local_max_dod, std::greater<uint64_t>(), MPI_COMM_WORLD);
-    uint64_t global_max_deg =
-        mpi_all_reduce(local_max_deg, std::greater<uint64_t>(), MPI_COMM_WORLD);
-    if (mpi_rank == 0) {
-      std::cout << "Largest DOD out degree = " << global_max_dod << std::endl;
-      std::cout << "Largest orig degree = " << global_max_deg << std::endl;
-    }
-    {
-      //
-      // 4)  Compute distributions
-      std::map<uint64_t, uint64_t> local_orig_degree;
-      std::map<uint64_t, uint64_t> local_2core_degree;
-      std::map<uint64_t, uint64_t> local_2core_out_degree;
 
-      uint64_t local_edge_count(0), local_dod_edge_count(0),
-          local_in_zero_count(0), local_in_zero_edges_count(0);
+      // for (auto vitr = g.vertices_begin(); vitr != g.vertices_end(); ++vitr) {
+      //    ofs_sv_partition << g.locator_to_label(*vitr);
+      //    for(auto pair : core2_directed[*vitr]) {
+      //      ofs_sv_partition << " " << pair.first;
+      //    }
+      //    ofs_sv_partition << std::endl;
+      //}
 
-      for (auto vitr = g.vertices_begin(); vitr != g.vertices_end(); ++vitr) {
-        local_orig_degree[g.degree(*vitr)]++;
-        local_2core_degree[core2_degree[*vitr]]++;
-        local_2core_out_degree[core2_directed[*vitr].size()]++;
-        local_edge_count += g.degree(*vitr);
-        local_dod_edge_count += core2_directed[*vitr].size();
-        if (core2_degree[*vitr] == core2_directed[*vitr].size()) {
-          ++local_in_zero_count;
-          local_in_zero_edges_count += core2_directed[*vitr].size();
+      // for (auto vitr = g.vertices_begin(); vitr != g.vertices_end(); ++vitr) {
+      //   std::cout << "Vertex " << g.locator_to_label(*vitr) << " :: ";
+      //     for(auto p : core2_directed[*vitr]) {
+      //       std::cout << p.first << " ";
+      //     }
+      //     std::cout << std::endl;
+      // }
+
+      // Sort Directed 2 core -- lazy
+      MPI_Barrier(MPI_COMM_WORLD);
+      uint64_t local_max_dod(0), local_max_deg(0);
+      start_time = MPI_Wtime();
+      {
+        for (auto vitr = g.vertices_begin(); vitr != g.vertices_end(); ++vitr) {
+          // core2_directed[*vitr].do_sort();
+          local_max_dod =
+              std::max(local_max_dod, uint64_t(core2_directed[*vitr].size()));
+          local_max_deg = std::max(local_max_deg, uint64_t(g.degree(*vitr)));
+        }
+        for (auto citr = g.controller_begin(); citr != g.controller_end();
+             ++citr) {
+          // core2_directed[*citr].do_sort();
+          local_max_dod =
+              std::max(local_max_dod, uint64_t(core2_directed[*citr].size()));
+          local_max_deg = std::max(local_max_deg, uint64_t(g.degree(*citr)));
         }
       }
-      for (auto citr = g.controller_begin(); citr != g.controller_end();
-           ++citr) {
-        local_orig_degree[g.degree(*citr)]++;
-        local_2core_degree[core2_degree[*citr]]++;
-        local_2core_out_degree[core2_directed[*citr].size()]++;
-        local_edge_count += g.degree(*citr);
-        local_dod_edge_count += core2_directed[*citr].size();
-        if (core2_degree[*citr] == core2_directed[*citr].size()) {
-          ++local_in_zero_count;
-          local_in_zero_edges_count += core2_directed[*citr].size();
-        }
-      }
-
-      uint64_t global_edge_count = mpi_all_reduce(
-          local_edge_count, std::plus<uint64_t>(), MPI_COMM_WORLD);
-      uint64_t global_dod_edge_count = mpi_all_reduce(
-          local_dod_edge_count, std::plus<uint64_t>(), MPI_COMM_WORLD);
-      uint64_t global_in_zero_count = mpi_all_reduce(
-          local_in_zero_count, std::plus<uint64_t>(), MPI_COMM_WORLD);
-      uint64_t global_in_zero_edge_count = mpi_all_reduce(
-          local_in_zero_edges_count, std::plus<uint64_t>(), MPI_COMM_WORLD);
-
+      MPI_Barrier(MPI_COMM_WORLD);
+      end_time = MPI_Wtime();
+      uint64_t global_max_dod =
+          mpi_all_reduce(local_max_dod, std::greater<uint64_t>(), MPI_COMM_WORLD);
+      uint64_t global_max_deg =
+          mpi_all_reduce(local_max_deg, std::greater<uint64_t>(), MPI_COMM_WORLD);
       if (mpi_rank == 0) {
-        std::cout << "global_edge_count = " << global_edge_count << std::endl;
-        std::cout << "global_dod_edge_count = " << global_dod_edge_count
-                  << std::endl;
-        std::cout << "global_in_zero_count = " << global_in_zero_count
-                  << std::endl;
-        std::cout << "global_in_zero_edge_count = " << global_in_zero_edge_count
-                  << std::endl;
+        std::cout << "Largest DOD out degree = " << global_max_dod << std::endl;
+        std::cout << "Largest orig degree = " << global_max_deg << std::endl;
       }
+      {
+        //
+        // 4)  Compute distributions
+        std::map<uint64_t, uint64_t> local_orig_degree;
+        std::map<uint64_t, uint64_t> local_2core_degree;
+        std::map<uint64_t, uint64_t> local_2core_out_degree;
 
-      // std::stringstream orig_degree, tcore_degree, tcore_out_degree;
-      // orig_degree << deg_output_fname << "_orig_degree.txt";
-      // tcore_degree << deg_output_fname << "_2core_degree.txt";
-      // tcore_out_degree << deg_output_fname << "_2core_out_degree.txt";
+        uint64_t local_edge_count(0), local_dod_edge_count(0),
+            local_in_zero_count(0), local_in_zero_edges_count(0);
 
-      // output_degree_distribution(local_orig_degree,
-      // orig_degree.str().c_str());
-      // output_degree_distribution(local_2core_degree,
-      // tcore_degree.str().c_str());
-      // output_degree_distribution(local_2core_out_degree,
-      // tcore_out_degree.str().c_str());
+        for (auto vitr = g.vertices_begin(); vitr != g.vertices_end(); ++vitr) {
+          local_orig_degree[g.degree(*vitr)]++;
+          local_2core_degree[core2_degree[*vitr]]++;
+          local_2core_out_degree[core2_directed[*vitr].size()]++;
+          local_edge_count += g.degree(*vitr);
+          local_dod_edge_count += core2_directed[*vitr].size();
+          if (core2_degree[*vitr] == core2_directed[*vitr].size()) {
+            ++local_in_zero_count;
+            local_in_zero_edges_count += core2_directed[*vitr].size();
+          }
+        }
+        for (auto citr = g.controller_begin(); citr != g.controller_end();
+             ++citr) {
+          local_orig_degree[g.degree(*citr)]++;
+          local_2core_degree[core2_degree[*citr]]++;
+          local_2core_out_degree[core2_directed[*citr].size()]++;
+          local_edge_count += g.degree(*citr);
+          local_dod_edge_count += core2_directed[*citr].size();
+          if (core2_degree[*citr] == core2_directed[*citr].size()) {
+            ++local_in_zero_count;
+            local_in_zero_edges_count += core2_directed[*citr].size();
+          }
+        }
+
+        uint64_t global_edge_count = mpi_all_reduce(
+            local_edge_count, std::plus<uint64_t>(), MPI_COMM_WORLD);
+        uint64_t global_dod_edge_count = mpi_all_reduce(
+            local_dod_edge_count, std::plus<uint64_t>(), MPI_COMM_WORLD);
+        uint64_t global_in_zero_count = mpi_all_reduce(
+            local_in_zero_count, std::plus<uint64_t>(), MPI_COMM_WORLD);
+        uint64_t global_in_zero_edge_count = mpi_all_reduce(
+            local_in_zero_edges_count, std::plus<uint64_t>(), MPI_COMM_WORLD);
+
+        if (mpi_rank == 0) {
+          std::cout << "global_edge_count = " << global_edge_count << std::endl;
+          std::cout << "global_dod_edge_count = " << global_dod_edge_count
+                    << std::endl;
+          std::cout << "global_in_zero_count = " << global_in_zero_count
+                    << std::endl;
+          std::cout << "global_in_zero_edge_count = " << global_in_zero_edge_count
+                    << std::endl;
+        }
+
+        // std::stringstream orig_degree, tcore_degree, tcore_out_degree;
+        // orig_degree << deg_output_fname << "_orig_degree.txt";
+        // tcore_degree << deg_output_fname << "_2core_degree.txt";
+        // tcore_out_degree << deg_output_fname << "_2core_out_degree.txt";
+
+        // output_degree_distribution(local_orig_degree,
+        // orig_degree.str().c_str());
+        // output_degree_distribution(local_2core_degree,
+        // tcore_degree.str().c_str());
+        // output_degree_distribution(local_2core_out_degree,
+        // tcore_out_degree.str().c_str());
+      }
     }
   }
+}
+
+template <typename TGraph>
+uint64_t triangle_count_wedges(TGraph& g, directed_core2_data<TGraph>& core2_directed, bool print_stats) {
+  typedef TGraph graph_type;
+
+  int mpi_size(0), mpi_rank(0);
+  CHK_MPI(MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank));
+  CHK_MPI(MPI_Comm_size(MPI_COMM_WORLD, &mpi_size));
 
   //
   // 3)  Build wedges & count
@@ -813,71 +818,82 @@ uint64_t new_triangle_count(TGraph& g, const char* deg_output_fname) {
   }
   MPI_Barrier(MPI_COMM_WORLD);
   double   end_time = MPI_Wtime();
-  uint64_t global_wedge_count =
-      mpi_all_reduce(local_wedge_count, std::plus<uint64_t>(), MPI_COMM_WORLD);
-  uint64_t global_master_wedge_count =
-      comm_world().all_reduce(local_master_wedge_count, MPI_SUM);
-  uint64_t global_delegate_skip =
-      comm_world().all_reduce(local_delegate_skip, MPI_SUM);
   if (mpi_rank == 0) {
     std::cout << "TC on directed 2core time = " << end_time - start_time
               << std::endl;
-    std::cout << "Total wedges checked = " << global_wedge_count << std::endl;
-    std::cout << "global_master_wedge_count = " << global_master_wedge_count
-              << std::endl;
-    std::cout << "global_delegate_skip = " << global_delegate_skip << std::endl;
   }
+  if (print_stats) {
+    uint64_t global_wedge_count =
+        mpi_all_reduce(local_wedge_count, std::plus<uint64_t>(), MPI_COMM_WORLD);
+    uint64_t global_master_wedge_count =
+        comm_world().all_reduce(local_master_wedge_count, MPI_SUM);
+    uint64_t global_delegate_skip =
+        comm_world().all_reduce(local_delegate_skip, MPI_SUM);
+    if (mpi_rank == 0) {
+      std::cout << "Total wedges checked = " << global_wedge_count << std::endl;
+      std::cout << "global_master_wedge_count = " << global_master_wedge_count
+                << std::endl;
+      std::cout << "global_delegate_skip = " << global_delegate_skip << std::endl;
+    }
 
-  uint64_t local_edge_triangle_count(0);
-  uint64_t local_j_count(0);
-  uint64_t local_edge_count(0);
-  for (auto vitr = g.vertices_begin(); vitr != g.vertices_end(); ++vitr) {
-    for (const auto& edge_info : core2_directed[*vitr]) {
-      local_edge_triangle_count += edge_info.second.edge_triangle_count;
-      ++local_edge_count;
-      if (edge_info.second.is_j) {
-        ++local_j_count;
+    uint64_t local_edge_triangle_count(0);
+    uint64_t local_j_count(0);
+    uint64_t local_edge_count(0);
+    for (auto vitr = g.vertices_begin(); vitr != g.vertices_end(); ++vitr) {
+      for (const auto& edge_info : core2_directed[*vitr]) {
+        local_edge_triangle_count += edge_info.second.edge_triangle_count;
+        ++local_edge_count;
+        if (edge_info.second.is_j) {
+          ++local_j_count;
+        }
       }
     }
-  }
-  uint64_t local_controller_dogr_degree(0);
-  for (auto citr = g.controller_begin(); citr != g.controller_end(); ++citr) {
-    // std::cout << "Controller  Info: " << whoami()
-    //           << " orig deg = " << g.degree(*citr)
-    //           << " dogr degree = " << core2_directed[*citr].size() <<
-    //           std::endl;
-    local_controller_dogr_degree += core2_directed[*citr].size();
-    for (const auto& edge_info : core2_directed[*citr]) {
-      local_edge_triangle_count += edge_info.second.edge_triangle_count;
-      ++local_edge_count;
-      if (edge_info.second.is_j) {
-        ++local_j_count;
+    uint64_t local_controller_dogr_degree(0);
+    for (auto citr = g.controller_begin(); citr != g.controller_end(); ++citr) {
+      // std::cout << "Controller  Info: " << whoami()
+      //           << " orig deg = " << g.degree(*citr)
+      //           << " dogr degree = " << core2_directed[*citr].size() <<
+      //           std::endl;
+      local_controller_dogr_degree += core2_directed[*citr].size();
+      for (const auto& edge_info : core2_directed[*citr]) {
+        local_edge_triangle_count += edge_info.second.edge_triangle_count;
+        ++local_edge_count;
+        if (edge_info.second.is_j) {
+          ++local_j_count;
+        }
       }
     }
-  }
-  uint64_t global_edge_triangle_count =
-      comm_world().all_reduce(local_edge_triangle_count, MPI_SUM);
+    uint64_t global_edge_triangle_count =
+        comm_world().all_reduce(local_edge_triangle_count, MPI_SUM);
 
-  uint64_t global_j_count = comm_world().all_reduce(local_j_count, MPI_SUM);
+    uint64_t global_j_count = comm_world().all_reduce(local_j_count, MPI_SUM);
 
-  uint64_t global_edge_count =
-      comm_world().all_reduce(local_edge_count, MPI_SUM);
-  uint64_t global_controller_dogr_degree =
-      comm_world().all_reduce(local_controller_dogr_degree, MPI_SUM);
+    uint64_t global_edge_count =
+        comm_world().all_reduce(local_edge_count, MPI_SUM);
+    uint64_t global_controller_dogr_degree =
+        comm_world().all_reduce(local_controller_dogr_degree, MPI_SUM);
 
-  if (comm_world().rank() == 0) {
-    std::cout << "global_controller_dogr_degree = "
-              << global_controller_dogr_degree << std::endl;
-    std::cout << "global_edge_triangle_count / 3 = "
-              << global_edge_triangle_count / 3 << std::endl;
-    std::cout << "global_j_count = " << global_j_count << " ratio = "
-              << double(global_j_count) / double(global_edge_count)
-              << std::endl;
+    if (comm_world().rank() == 0) {
+      std::cout << "global_controller_dogr_degree = "
+                << global_controller_dogr_degree << std::endl;
+      std::cout << "global_edge_triangle_count / 3 = "
+                << global_edge_triangle_count / 3 << std::endl;
+      std::cout << "global_j_count = " << global_j_count << " ratio = "
+                << double(global_j_count) / double(global_edge_count)
+                << std::endl;
+    }
   }
 
   uint64_t global_triangle_count = mpi_all_reduce(
       local_triangle_count, std::plus<uint64_t>(), MPI_COMM_WORLD);
   return global_triangle_count;
+}
+
+template <typename TGraph>
+uint64_t new_triangle_count(TGraph& g, const char* deg_output_fname) {
+  directed_core2_data<TGraph> core2_directed(g);
+  triangle_count_orient(g, core2_directed, true);
+  return triangle_count_wedges(g, core2_directed, true);
 }
 
 }  // end namespace havoqgt
