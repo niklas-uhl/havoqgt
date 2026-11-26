@@ -15,8 +15,8 @@
 #include <havoqgt/mpi.hpp>
 #include <iterator>
 #include <vector>
-//#include <ygm/mailbox_p2p_noroute.hpp>
-#include <ygm/mailbox_p2p_nlnr.hpp>
+//#include <havoqgt/ygm/mailbox_p2p_noroute.hpp>
+#include <havoqgt/ygm/mailbox_p2p_nlnr.hpp>
 
 namespace havoqgt {
 

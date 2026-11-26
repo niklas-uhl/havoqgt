@@ -19,7 +19,7 @@
 #include <vector>
 
 
-#include <ygm/mpi.hpp>
+#include <havoqgt/ygm/mpi.hpp>
 
 // #define CHK_MPI(a) { if (a != MPI_SUCCESS) {\
 //                       char* error_string = NULL; \

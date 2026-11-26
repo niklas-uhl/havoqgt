@@ -7,7 +7,7 @@
 #include <iostream>
 #include <sstream>
 
-namespace ygm {
+namespace havoqgt::ygm {
 const comm& comm_world() {
   static comm world(MPI_COMM_WORLD);
   return world;
@@ -264,4 +264,4 @@ inline std::string whoami() {
   return sstr.str();
 }
 
-}  // namespace ygm
+}  // namespace havoqgt::ygm

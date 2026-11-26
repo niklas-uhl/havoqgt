@@ -17,7 +17,7 @@
 #include <sstream>
 #include <tuple>
 #include <vector>
-#include <ygm/mpi.hpp>
+#include <havoqgt/ygm/mpi.hpp>
 
 namespace kronecker {
 
@@ -26,7 +26,7 @@ T read_graph_file(std::string filename,
                   std::vector<std::tuple<T, T, W>>& edge_list) {
   edge_list.clear();
   T num_vertices(0);
-  if (ygm::comm_world().rank() == 0) {
+  if (havoqgt::ygm::comm_world().rank() == 0) {
     std::ifstream filestream(filename);
 
     if (filestream.is_open()) {
@@ -62,10 +62,10 @@ T read_graph_file(std::string filename,
     }
   }
 
-  ygm::comm_world().broadcast(num_vertices, 0);
-  ygm::comm_world().broadcast(edge_list, 0);
+  havoqgt::ygm::comm_world().broadcast(num_vertices, 0);
+  havoqgt::ygm::comm_world().broadcast(edge_list, 0);
 
-  // std::cout << "Rank = " << ygm::comm_world().rank()
+  // std::cout << "Rank = " << havoqgt::ygm::comm_world().rank()
   //           << " num_vertices = " << num_vertices
   //           << " edge_list.size() = " << edge_list.size() << std::endl;
 
@@ -170,39 +170,39 @@ class kronecker_edge_generator {
         m_scramble(scramble),
         m_undirected(undirected),
         m_local_edge_count(
-            ((m_graph1.size() / ygm::comm_world().size()) * m_graph2.size()) +
-            (ygm::comm_world().rank() <
-             (m_graph1.size() % ygm::comm_world().size())) *
+            ((m_graph1.size() / havoqgt::ygm::comm_world().size()) * m_graph2.size()) +
+            (havoqgt::ygm::comm_world().rank() <
+             (m_graph1.size() % havoqgt::ygm::comm_world().size())) *
                 m_graph2.size()),
         m_graph1_itr(m_graph1.begin()),
         m_graph2_itr(m_graph2.begin()),
-        m_graph1_pos(ygm::comm_world().rank()),
+        m_graph1_pos(havoqgt::ygm::comm_world().rank()),
         m_has_edge_data(true) {
     m_vertex_scale =
         (uint64_t)ceil(log2(m_num_vertices_graph1 * m_num_vertices_graph2));
-    m_graph1_itr += ygm::comm_world().rank();
+    m_graph1_itr += havoqgt::ygm::comm_world().rank();
   }
 
   kronecker_edge_generator(std::string filename1, std::string filename2,
                            bool scramble = false, bool undirected = false)
       : m_scramble(scramble),
         m_undirected(undirected),
-        m_graph1_pos(ygm::comm_world().rank()),
+        m_graph1_pos(havoqgt::ygm::comm_world().rank()),
         m_has_edge_data(true) {
     m_num_vertices_graph1 = kronecker::read_graph_file(filename1, m_graph1);
     m_num_vertices_graph2 = kronecker::read_graph_file(filename2, m_graph2);
     m_local_edge_count =
-        ((m_graph1.size() / ygm::comm_world().size()) * m_graph2.size()) +
-        (ygm::comm_world().rank() <
-         (m_graph1.size() % ygm::comm_world().size())) *
+        ((m_graph1.size() / havoqgt::ygm::comm_world().size()) * m_graph2.size()) +
+        (havoqgt::ygm::comm_world().rank() <
+         (m_graph1.size() % havoqgt::ygm::comm_world().size())) *
             m_graph2.size();
     m_graph1_itr = m_graph1.begin();
     m_graph2_itr = m_graph2.begin();
-    m_graph1_itr += ygm::comm_world().rank();
+    m_graph1_itr += havoqgt::ygm::comm_world().rank();
 
     m_vertex_scale =
         (uint64_t)ceil(log2(m_num_vertices_graph1 * m_num_vertices_graph2));
-    if (ygm::comm_world().rank() == 0) {
+    if (havoqgt::ygm::comm_world().rank() == 0) {
       std::cout << "Vertex Scale: " << m_vertex_scale << std::endl;
       std::cout << "sizeof(size_t) = " << sizeof(size_t) << std::endl;
     }
@@ -212,8 +212,8 @@ class kronecker_edge_generator {
     // Reset iterators to prepare to read
     m_graph1_itr = m_graph1.begin();
     m_graph2_itr = m_graph2.begin();
-    m_graph1_pos = ygm::comm_world().rank();
-    m_graph1_itr += ygm::comm_world().rank();
+    m_graph1_pos = havoqgt::ygm::comm_world().rank();
+    m_graph1_itr += havoqgt::ygm::comm_world().rank();
     return input_iterator_type(this, 0, m_local_edge_count == 0);
   }
 
@@ -253,7 +253,7 @@ class kronecker_edge_generator {
     if (m_graph2_itr == m_graph2.end()) {
       m_graph2_itr = m_graph2.begin();
 
-      int increments = std::min(uint64_t(ygm::comm_world().size()),
+      int increments = std::min(uint64_t(havoqgt::ygm::comm_world().size()),
                                 m_graph1.size() - m_graph1_pos);
       m_graph1_itr += increments;
     }

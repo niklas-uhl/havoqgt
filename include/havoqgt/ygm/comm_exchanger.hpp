@@ -8,9 +8,9 @@
 #include <deque>
 #include <tuple>
 #include <vector>
-#include <ygm/mpi.hpp>
+#include <havoqgt/ygm/mpi.hpp>
 
-namespace ygm {
+namespace havoqgt::ygm {
 
 template <typename MSG>
 class comm_exchanger {
@@ -180,5 +180,5 @@ class comm_exchanger {
   // exchange data
   std::vector<count_pair> m_vec_recv_counts;
   std::deque<std::pair<MPI_Request, int>> m_req_irecv_counts;  // req, rank
-};                                                             // namespace ygm
-}  // namespace ygm
+};                                                             // namespace havoqgt::ygm
+}  // namespace havoqgt::ygm

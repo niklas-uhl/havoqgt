@@ -24,7 +24,7 @@
     }                                                            \
   }
 
-namespace ygm {
+namespace havoqgt::ygm {
 
 inline MPI_Datatype mpi_typeof(char) { return MPI_CHAR; }
 inline MPI_Datatype mpi_typeof(signed short) { return MPI_SHORT; }
@@ -130,6 +130,6 @@ class comm {
 
 void abort(int errorcode = -1) { MPI_Abort(MPI_COMM_WORLD, errorcode); }
 
-}  // namespace ygm
+}  // namespace havoqgt::ygm
 
-#include <ygm/impl/mpi.ipp>
+#include <havoqgt/ygm/impl/mpi.ipp>

@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include <ygm/comm_exchanger.hpp>
-#include <ygm/mpi.hpp>
+#include <havoqgt/ygm/comm_exchanger.hpp>
+#include <havoqgt/ygm/mpi.hpp>
 
 
 #include <assert.h>
@@ -18,7 +18,7 @@
 
 using std::vector;
 
-namespace ygm {
+namespace havoqgt::ygm {
 template <typename Data, typename RecvHandlerFunc,
           template <typename> class EXCHANGER = comm_exchanger>
 class mailbox_p2p_nlnr {
@@ -333,4 +333,4 @@ class mailbox_p2p_nlnr {
   //     return vm;
   //   }
 };
-}  // namespace ygm
+}  // namespace havoqgt::ygm
