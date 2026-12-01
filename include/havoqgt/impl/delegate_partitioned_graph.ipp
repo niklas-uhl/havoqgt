@@ -1702,24 +1702,17 @@ delegate_partitioned_graph<Allocator>::vertices_begin() const {
 template <typename Allocator>
 inline typename delegate_partitioned_graph<Allocator>::vertex_iterator
 delegate_partitioned_graph<Allocator>::vertices_end() const {
-  // TODO:  Would better to stor the end, instead of recomputing each time...
-  size_t last_index    = m_owned_info.empty() ? 0 : m_owned_info.size() - 1;
-  // katric: stop at index 0. A rank whose first label (its rank) exceeds the max vertex (more ranks than vertices)
-  // owns no vertex; the loop below used to step below index 0 (assert, or unsigned wrap-around without asserts).
-  while (last_index > 0 &&
-         locator_to_label(*vertex_iterator(last_index, this)) > m_global_max_vertex) {
-    --last_index;
+  // katric: one backward scan to the slot after the last owned non-delegate vertex. Stepping back
+  // with a vertex_iterator per slot rescanned the trailing delegates forward each time, quadratic
+  // in their number, and visitor_queue calls this once per loop iteration. A rank owning no
+  // vertex (more ranks than vertices) gets the empty range at index 0.
+  size_t end_index = m_owned_info.size();
+  while (end_index > 0 &&
+         (m_owned_info[end_index - 1].is_delegate ||
+          (end_index - 1) * uint64_t(m_mpi_size) + m_mpi_rank > m_global_max_vertex)) {
+    --end_index;
   }
-  auto itr_to_return = vertex_iterator(last_index, this);
-  if (locator_to_label(*itr_to_return) > m_global_max_vertex) {
-    return itr_to_return;  // katric: no owned vertex, empty range [0, 0)
-  }
-  // This approach has a bug if last/largest vertex is zero degree
-  // while(last_index > 1 && (m_owned_info[last_index-1].low_csr_idx ==
-  // m_owned_info[last_index].low_csr_idx)) {
-  //  --last_index;
-  //}
-  return ++itr_to_return;
+  return vertex_iterator(end_index, this);
 }
 
 template <typename Allocator>

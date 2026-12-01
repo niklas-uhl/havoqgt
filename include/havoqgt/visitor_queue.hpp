@@ -161,13 +161,16 @@ class visitor_queue {
   void init_visitor_traversal() {
     auto citr = m_ptr_graph->controller_begin();
     auto vitr = m_ptr_graph->vertices_begin();
+    // katric: the graph does not change during the traversal, so the ends are computed once
+    auto const cend = m_ptr_graph->controller_end();
+    auto const vend = m_ptr_graph->vertices_end();
     do {
-      if (citr != m_ptr_graph->controller_end()) {
+      if (citr != cend) {
         visitor_type v(*citr);
         do_init_visit(v);
         ++citr;
       }
-      if (vitr != m_ptr_graph->vertices_end()) {
+      if (vitr != vend) {
         visitor_type v(*vitr);
         do_init_visit(v);
         ++vitr;
@@ -178,8 +181,7 @@ class visitor_queue {
         visitor_type this_visitor = pop_top();
         do_visit(this_visitor);
       }
-    } while (citr != m_ptr_graph->controller_end() ||
-             vitr != m_ptr_graph->vertices_end() || !empty() ||
+    } while (citr != cend || vitr != vend || !empty() ||
              !m_p_mailbox->global_empty());
   }
 
