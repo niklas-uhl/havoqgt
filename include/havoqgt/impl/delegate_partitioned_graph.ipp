@@ -435,7 +435,8 @@ void delegate_partitioned_graph<Allocator>::count_edge_degrees(
 
     if (outgoing >= delegate_degree_threshold) {
       const uint64_t global_id = (i * m_mpi_size) + m_mpi_rank;
-      assert(global_id != 0);
+      // katric: vertex 0 may be a hub (RMAT without scrambling); the delegate maps look ids up
+      // with find/count, so 0 is not a sentinel
       temp_hubs.push_back(global_id);
     } else {
       m_edges_low_count += m_local_outgoing_count[i];
@@ -565,7 +566,7 @@ void delegate_partitioned_graph<Allocator>::initialize_low_meta_data(
     } else {
 #ifdef DEBUG_DPG
       const uint64_t global_id = (vert_id * m_mpi_size) + m_mpi_rank;
-      assert(global_id != 0);
+      // katric: vertex 0 may be a hub, see count_edge_degrees
       if (global_id < m_max_vertex) {
         // IF vert_id == size-1 then the above will be true
         // And this assert will hit incorrectly
