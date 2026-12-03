@@ -19,9 +19,13 @@
 #include <cstdlib>
 #include <iterator>
 #include <vector>
+#include <string>
+#include <functional>
+#include <stdexcept>
 //#include <havoqgt/ygm/mailbox_p2p_noroute.hpp>
 #include <havoqgt/ygm/mailbox_p2p_nlnr.hpp>
 #include <havoqgt/async_mailbox.hpp>
+#include <havoqgt/ygm_comm_mailbox.hpp>
 #include <memory>
 
 namespace havoqgt {
@@ -54,51 +58,99 @@ class visitor_queue {
     visitor_queue* m_vq;
   };
 
-  // diag/progress: HAVOQGT_ASYNC_MAILBOX=1 swaps YGM's lockstep exchanges for async_mailbox
-  // (HAVOQGT_ASYNC_AGGREGATION messages per buffer, default 4096).
+  // diag/progress: the messaging layer is chosen at run time. HAVOQGT_MAILBOX=lockstep
+  // (default: YGM's old mailbox_p2p_nlnr, lockstep exchanges), async (async_mailbox,
+  // HAVOQGT_ASYNC_AGGREGATION messages per buffer, default 4096; also HAVOQGT_ASYNC_MAILBOX=1)
+  // or ygm (upstream ygm::comm, if available; routing from YGM_COMM_ROUTING).
   class mailbox_type {
     using nlnr_type  = ygm::mailbox_p2p_nlnr<visitor_type, mailbox_recv>;
     using async_type = async_mailbox<visitor_type, mailbox_recv>;
+#ifdef HAVOQGT_HAVE_YGM_COMM
+    using ygm_type = ygm_comm_mailbox<visitor_type, mailbox_recv>;
+#endif
 
    public:
     mailbox_type(mailbox_recv recv, int ygm_batch) {
-      char const* async = getenv("HAVOQGT_ASYNC_MAILBOX");
-      if (async != nullptr && atoi(async) != 0) {
+      std::string kind = "lockstep";
+      if (char const* env = getenv("HAVOQGT_MAILBOX")) {
+        kind = env;
+      } else if (char const* env = getenv("HAVOQGT_ASYNC_MAILBOX");
+                 env != nullptr && atoi(env) != 0) {
+        kind = "async";
+      }
+      if (kind == "async") {
         char const* aggregation = getenv("HAVOQGT_ASYNC_AGGREGATION");
         m_async = std::make_unique<async_type>(
             recv, aggregation != nullptr ? std::max(1, atoi(aggregation)) : 4096);
-      } else {
+      } else if (kind == "ygm") {
+#ifdef HAVOQGT_HAVE_YGM_COMM
+        m_ygm = std::make_unique<ygm_type>(recv);
+#else
+        throw std::runtime_error("HAVOQGT_MAILBOX=ygm: built without upstream YGM");
+#endif
+      } else if (kind == "lockstep") {
         m_nlnr = std::make_unique<nlnr_type>(recv, ygm_batch);
+      } else {
+        throw std::runtime_error("unknown HAVOQGT_MAILBOX: " + kind);
       }
     }
+
+    template <typename Function>
+    decltype(auto) dispatch(Function&& fn) {
+#ifdef HAVOQGT_HAVE_YGM_COMM
+      if (m_ygm) return fn(*m_ygm);
+#endif
+      if (m_async) return fn(*m_async);
+      return fn(*m_nlnr);
+    }
+    template <typename Function>
+    decltype(auto) dispatch(Function&& fn) const {
+#ifdef HAVOQGT_HAVE_YGM_COMM
+      if (m_ygm) return fn(*m_ygm);
+#endif
+      if (m_async) return fn(*m_async);
+      return fn(*m_nlnr);
+    }
+
+    void set_drain(std::function<void()> drain) {
+#ifdef HAVOQGT_HAVE_YGM_COMM
+      if (m_ygm) m_ygm->set_drain(std::move(drain));
+#endif
+    }
     void send(uint32_t dest, visitor_type const& v) {
-      m_async ? m_async->send(dest, v) : m_nlnr->send(dest, v);
+      dispatch([&](auto& m) { m.send(dest, v); });
     }
     void send_bcast(visitor_type const& v) {
-      m_async ? m_async->send_bcast(v) : m_nlnr->send_bcast(v);
+      dispatch([&](auto& m) { m.send_bcast(v); });
     }
     void poll() {
+#ifdef HAVOQGT_HAVE_YGM_COMM
+      if (m_ygm) m_ygm->poll();
+#endif
       if (m_async) m_async->poll();
     }
     bool global_empty() {
-      return m_async ? m_async->global_empty() : m_nlnr->global_empty();
+      return dispatch([](auto& m) { return m.global_empty(); });
     }
     uint64_t count_exchanges() const {
-      return m_async ? m_async->count_exchanges() : m_nlnr->count_exchanges();
+      return dispatch([](auto const& m) { return m.count_exchanges(); });
     }
     uint64_t last_exchange_total() const {
-      return m_async ? m_async->last_exchange_total() : m_nlnr->last_exchange_total();
+      return dispatch([](auto const& m) { return m.last_exchange_total(); });
     }
     uint64_t local_sends() const {
-      return m_async ? m_async->local_sends() : m_nlnr->local_sends();
+      return dispatch([](auto const& m) { return m.local_sends(); });
     }
     uint64_t local_bcasts() const {
-      return m_async ? m_async->local_bcasts() : m_nlnr->local_bcasts();
+      return dispatch([](auto const& m) { return m.local_bcasts(); });
     }
 
    private:
     std::unique_ptr<nlnr_type>  m_nlnr;
     std::unique_ptr<async_type> m_async;
+#ifdef HAVOQGT_HAVE_YGM_COMM
+    std::unique_ptr<ygm_type> m_ygm;
+#endif
   };
 
  public:
@@ -121,6 +173,7 @@ class visitor_queue {
       // std::cout << "YGM_BATCH_SIZE = " << ygm_batch << std::endl;
     }
     m_p_mailbox = new mailbox_type(mailbox_recv(this), ygm_batch);
+    m_p_mailbox->set_drain([this] { drain(); });
   }
 
   ~visitor_queue() {
@@ -235,16 +288,7 @@ class visitor_queue {
         do_init_visit(v);
         ++vitr;
       }
-      process_pending_controllers();
-      while (!empty()) {
-        process_pending_controllers();
-        visitor_type this_visitor = pop_top();
-        do_visit(this_visitor);
-        if ((m_visits & 0x3FF) == 0) {
-          m_p_mailbox->poll();
-          if ((m_visits & 0xFFFF) == 0) progress();
-        }
-      }
+      drain();
       progress();
     } while (citr != cend || vitr != vend || !empty() ||
              !m_p_mailbox->global_empty());
@@ -268,6 +312,22 @@ class visitor_queue {
       }
     } while (sitr != local_sources.end() || !empty() ||
              !m_p_mailbox->global_empty());
+  }
+
+  // processes the local queue until it is empty, polling the mailbox
+  void drain() {
+    process_pending_controllers();
+    while (!empty()) {
+      process_pending_controllers();
+      // a poll below can deliver delegate broadcasts only, which the line above consumes
+      if (m_localqueue_owned.empty()) continue;
+      visitor_type this_visitor = pop_top();
+      do_visit(this_visitor);
+      if ((m_visits & 0x3FF) == 0) {
+        m_p_mailbox->poll();
+        if ((m_visits & 0xFFFF) == 0) progress();
+      }
+    }
   }
 
   void queue_visitor(const visitor_type& v) {
