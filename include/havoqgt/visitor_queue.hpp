@@ -21,6 +21,8 @@
 #include <vector>
 //#include <havoqgt/ygm/mailbox_p2p_noroute.hpp>
 #include <havoqgt/ygm/mailbox_p2p_nlnr.hpp>
+#include <havoqgt/async_mailbox.hpp>
+#include <memory>
 
 namespace havoqgt {
 
@@ -52,7 +54,52 @@ class visitor_queue {
     visitor_queue* m_vq;
   };
 
-  typedef ygm::mailbox_p2p_nlnr<visitor_type, mailbox_recv> mailbox_type;
+  // diag/progress: HAVOQGT_ASYNC_MAILBOX=1 swaps YGM's lockstep exchanges for async_mailbox
+  // (HAVOQGT_ASYNC_AGGREGATION messages per buffer, default 4096).
+  class mailbox_type {
+    using nlnr_type  = ygm::mailbox_p2p_nlnr<visitor_type, mailbox_recv>;
+    using async_type = async_mailbox<visitor_type, mailbox_recv>;
+
+   public:
+    mailbox_type(mailbox_recv recv, int ygm_batch) {
+      char const* async = getenv("HAVOQGT_ASYNC_MAILBOX");
+      if (async != nullptr && atoi(async) != 0) {
+        char const* aggregation = getenv("HAVOQGT_ASYNC_AGGREGATION");
+        m_async = std::make_unique<async_type>(
+            recv, aggregation != nullptr ? std::max(1, atoi(aggregation)) : 4096);
+      } else {
+        m_nlnr = std::make_unique<nlnr_type>(recv, ygm_batch);
+      }
+    }
+    void send(uint32_t dest, visitor_type const& v) {
+      m_async ? m_async->send(dest, v) : m_nlnr->send(dest, v);
+    }
+    void send_bcast(visitor_type const& v) {
+      m_async ? m_async->send_bcast(v) : m_nlnr->send_bcast(v);
+    }
+    void poll() {
+      if (m_async) m_async->poll();
+    }
+    bool global_empty() {
+      return m_async ? m_async->global_empty() : m_nlnr->global_empty();
+    }
+    uint64_t count_exchanges() const {
+      return m_async ? m_async->count_exchanges() : m_nlnr->count_exchanges();
+    }
+    uint64_t last_exchange_total() const {
+      return m_async ? m_async->last_exchange_total() : m_nlnr->last_exchange_total();
+    }
+    uint64_t local_sends() const {
+      return m_async ? m_async->local_sends() : m_nlnr->local_sends();
+    }
+    uint64_t local_bcasts() const {
+      return m_async ? m_async->local_bcasts() : m_nlnr->local_bcasts();
+    }
+
+   private:
+    std::unique_ptr<nlnr_type>  m_nlnr;
+    std::unique_ptr<async_type> m_async;
+  };
 
  public:
   visitor_queue(TGraph* _graph, AlgData& _alg_data)
@@ -193,7 +240,10 @@ class visitor_queue {
         process_pending_controllers();
         visitor_type this_visitor = pop_top();
         do_visit(this_visitor);
-        if ((m_visits & 0xFFFF) == 0) progress();
+        if ((m_visits & 0x3FF) == 0) {
+          m_p_mailbox->poll();
+          if ((m_visits & 0xFFFF) == 0) progress();
+        }
       }
       progress();
     } while (citr != cend || vitr != vend || !empty() ||
