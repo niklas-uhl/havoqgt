@@ -152,6 +152,12 @@ class mailbox_p2p_nlnr {
 
   bool global_empty() { return do_exchange() == 0; }
 
+  // diag/progress: every do_exchange is a lockstep superstep on all ranks
+  uint64_t count_exchanges() const { return m_count_exchanges; }
+  uint64_t last_exchange_total() const { return m_last_exchange_total; }
+  uint64_t local_sends() const { return m_local_send; }
+  uint64_t local_bcasts() const { return m_local_bcast; }
+
   void wait_empty() {
     do {
     } while (!global_empty());
@@ -271,6 +277,7 @@ class mailbox_p2p_nlnr {
         [&](const message& msg) { m_recv_func(this, msg.bcast, msg.data); },
         total);
     m_send_count = 0;
+    m_last_exchange_total = total;
 
     //
     // push out recursive queued
@@ -310,6 +317,7 @@ class mailbox_p2p_nlnr {
   uint32_t m_total_sent      = 0;
   uint64_t m_local_send      = 0;
   uint64_t m_local_bcast     = 0;
+  uint64_t m_last_exchange_total = 0;
   int      m_node_rank;
   int      m_layer_rank;
   int      m_parity;

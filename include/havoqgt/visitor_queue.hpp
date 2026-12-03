@@ -13,6 +13,10 @@
 #include <havoqgt/detail/reservable_priority_queue.hpp>
 #include <havoqgt/detail/visitor_priority_queue.hpp>
 #include <havoqgt/mpi.hpp>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <vector>
 //#include <havoqgt/ygm/mailbox_p2p_noroute.hpp>
@@ -60,6 +64,12 @@ class visitor_queue {
     }
     m_world_rank = comm_world().rank();
     m_world_size = comm_world().size();
+    if (char const* env = getenv("HAVOQGT_PROGRESS_SECONDS")) {
+      m_progress_seconds = atof(env);
+    }
+    if (char const* env = getenv("HAVOQGT_PROGRESS_STRIDE")) {
+      m_progress_stride = std::max(1, atoi(env));
+    }
     if (m_world_rank == 0) {
       // std::cout << "YGM_BATCH_SIZE = " << ygm_batch << std::endl;
     }
@@ -139,6 +149,7 @@ class visitor_queue {
   }
 
   void do_visit(visitor_type& this_visitor) {
+    ++m_visits;
     vertex_locator v   = this_visitor.vertex;
     bool           ret = this_visitor.visit(*m_ptr_graph, this, m_alg_data);
     if (ret && v.is_delegate_master()) {
@@ -149,6 +160,7 @@ class visitor_queue {
   }
 
   void do_init_visit(visitor_type& this_visitor) {
+    ++m_init_visits;
     vertex_locator v = this_visitor.vertex;
     bool ret         = this_visitor.init_visit(*m_ptr_graph, this, m_alg_data);
     if (ret && v.is_delegate_master()) {
@@ -164,6 +176,7 @@ class visitor_queue {
     // katric: the graph does not change during the traversal, so the ends are computed once
     auto const cend = m_ptr_graph->controller_end();
     auto const vend = m_ptr_graph->vertices_end();
+    progress_start();
     do {
       if (citr != cend) {
         visitor_type v(*citr);
@@ -180,9 +193,12 @@ class visitor_queue {
         process_pending_controllers();
         visitor_type this_visitor = pop_top();
         do_visit(this_visitor);
+        if ((m_visits & 0xFFFF) == 0) progress();
       }
+      progress();
     } while (citr != cend || vitr != vend || !empty() ||
              !m_p_mailbox->global_empty());
+    progress(true);
   }
 
   void init_visitor_traversal(
@@ -364,6 +380,50 @@ class visitor_queue {
     return m_localqueue_owned.empty() && m_localqueue_delegates.empty() &&
            m_local_controller_queue.empty();
   }
+
+  // diag/progress: with HAVOQGT_PROGRESS_SECONDS > 0, every HAVOQGT_PROGRESS_STRIDE-th rank
+  // (default 48, one per SuperMUC node) reports its counters to stderr at that interval
+  // and once at the end of the traversal. No communication.
+  using progress_clock = std::chrono::steady_clock;
+
+  void progress_start() {
+    m_progress_start = progress_clock::now();
+    m_progress_next  = m_progress_start;
+  }
+
+  void progress(bool final = false) {
+    if (m_progress_seconds <= 0 || m_world_rank % m_progress_stride != 0) {
+      return;
+    }
+    auto const now = progress_clock::now();
+    if (!final && now < m_progress_next) {
+      return;
+    }
+    m_progress_next =
+        now + std::chrono::duration_cast<progress_clock::duration>(
+                  std::chrono::duration<double>(m_progress_seconds));
+    std::fprintf(stderr,
+                 "havoqgt-progress%s rank=%d t=%.1f exchanges=%llu "
+                 "last_exchange_total=%llu init_visits=%llu visits=%llu "
+                 "queue=%zu sends=%llu bcasts=%llu\n",
+                 final ? "-final" : "", m_world_rank,
+                 std::chrono::duration<double>(now - m_progress_start).count(),
+                 static_cast<unsigned long long>(m_p_mailbox->count_exchanges()),
+                 static_cast<unsigned long long>(m_p_mailbox->last_exchange_total()),
+                 static_cast<unsigned long long>(m_init_visits),
+                 static_cast<unsigned long long>(m_visits),
+                 m_localqueue_owned.size(),
+                 static_cast<unsigned long long>(m_p_mailbox->local_sends()),
+                 static_cast<unsigned long long>(m_p_mailbox->local_bcasts()));
+    std::fflush(stderr);
+  }
+
+  double                       m_progress_seconds = 0;
+  int                          m_progress_stride  = 48;
+  progress_clock::time_point   m_progress_start;
+  progress_clock::time_point   m_progress_next;
+  uint64_t                     m_visits      = 0;
+  uint64_t                     m_init_visits = 0;
 
   /*  void init_visitor_traversal() {
       typedef typename graph_type::vertex_iterator vitr_type;
