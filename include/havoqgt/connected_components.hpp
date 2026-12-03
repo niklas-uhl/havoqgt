@@ -11,10 +11,23 @@
 
 namespace havoqgt {
 
+// diag/progress: with HAVOQGT_CC_HASHED_LABELS=1, labels are ordered by vertex_locator::hash()
+// (an invertible mix, so still a strict total order) instead of by vertex ID. Read once per
+// connected_components() call.
+inline bool cc_hashed_labels = false;
+
 template <typename Graph>
 class cc_visitor {
  public:
   typedef typename Graph::vertex_locator vertex_locator;
+
+  // true if label a precedes label b
+  static bool label_less(Graph const& graph, vertex_locator a, vertex_locator b) {
+    if (cc_hashed_labels) {
+      return a.hash() < b.hash();
+    }
+    return graph.locator_to_label(a) < graph.locator_to_label(b);
+  }
   cc_visitor() {}
   cc_visitor(vertex_locator _vertex, vertex_locator _cc)
       : vertex(_vertex), m_cc(_cc) {}
@@ -29,8 +42,7 @@ class cc_visitor {
     }
     auto& graph   = std::get<0>(alg_data);
     auto& cc_data = std::get<1>(alg_data);
-    if (graph.locator_to_label(m_cc) <
-        graph.locator_to_label(cc_data[vertex])) {
+    if (label_less(graph, m_cc, cc_data[vertex])) {
       cc_data[vertex] = m_cc;
       return true;
     }
@@ -53,14 +65,13 @@ class cc_visitor {
       return false;
     }
 
-    if (graph.locator_to_label(cc_data[vertex]) >=
-        graph.locator_to_label(m_cc)) {
+    if (!label_less(graph, cc_data[vertex], m_cc)) {
       cc_data[vertex] = m_cc;
       for (auto eitr = g.edges_begin(vertex); eitr != g.edges_end(vertex);
            ++eitr) {
         auto neighbor = eitr.target();
         if (e_predicate(eitr)) {
-          if (graph.locator_to_label(m_cc) < graph.locator_to_label(neighbor)) {
+          if (label_less(graph, m_cc, neighbor)) {
             cc_visitor new_visitor(neighbor, m_cc);
             vis_queue->queue_visitor(new_visitor);
           }
@@ -72,6 +83,9 @@ class cc_visitor {
   }
 
   friend inline bool operator>(const cc_visitor& v1, const cc_visitor& v2) {
+    if (cc_hashed_labels && !(v1.m_cc == v2.m_cc)) {
+      return v2.m_cc.hash() < v1.m_cc.hash();
+    }
     if (v2.m_cc < v1.m_cc) {
       return true;
     } else if (v1.m_cc < v2.m_cc) {
@@ -97,6 +111,8 @@ template <typename TGraph, typename CCData, typename VFunction,
 void connected_components(TGraph* g, CCData& cc_data, VFunction& v_predicate,
                           EFunction& e_predicate) {
   typedef cc_visitor<TGraph> visitor_type;
+  char const* hashed = getenv("HAVOQGT_CC_HASHED_LABELS");
+  cc_hashed_labels   = hashed != nullptr && atoi(hashed) != 0;
 
   for (auto vitr = g->vertices_begin(); vitr != g->vertices_end(); ++vitr) {
     cc_data[*vitr] = *vitr;
