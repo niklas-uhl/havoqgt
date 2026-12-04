@@ -7,7 +7,8 @@
 // HAVOQGT_BRIEFKASTEN_POLL_FLUSH=1 also flushes the largest buffer on every poll, as
 // ygm::comm::local_progress() flushes one buffer (flat only). Unset, BriefKAsten's defaults
 // apply. HAVOQGT_BRIEFKASTEN_REQUEST_SLOTS sets the number of send/receive slots (default 8).
-// Termination is BriefKAsten's terminate(). HAVOQGT_MAILBOX_STATS=1 prints counters.
+// Termination is BriefKAsten's terminate(). HAVOQGT_MAILBOX_STATS=1 prints counters. HAVOQGT_EXCHANGE_BARRIER=1
+// (lockstep) enters each exchange through a timed MPI_Barrier: waiting for the slowest rank vs the exchange itself.
 // lockstep: as HavoqGT's bundled mailbox, received visitors are held back until a collective
 // exchange (terminate() in synchronous mode), started when a rank has sent batch messages or is
 // idle; the traversal ends after an exchange that carried no message.
@@ -100,6 +101,7 @@ class briefkasten_mailbox {
       m_poll_flush = atoi(env) != 0;
     }
     m_print_stats = getenv("HAVOQGT_MAILBOX_STATS") != nullptr;
+    m_exchange_barrier = getenv("HAVOQGT_EXCHANGE_BARRIER") != nullptr;
     if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_FLOW_CONTROL");
         env != nullptr && atoi(env) == 0) {
       config.num_credit_buffers = 0;
@@ -191,6 +193,11 @@ class briefkasten_mailbox {
 
   // collective; true if no rank sent anything since the previous exchange
   bool exchange() {
+    if (m_exchange_barrier) {
+      double const arrived = MPI_Wtime();
+      MPI_Barrier(m_comm);
+      m_barrier_time += MPI_Wtime() - arrived;
+    }
     double const start = MPI_Wtime();
     with_queue([&](auto& queue) {
       while (!queue.terminate(handler())) {
@@ -220,20 +227,32 @@ class briefkasten_mailbox {
           return queue;
         }
       }();
-      return std::array<uint64_t, 6>{q.message_counts().send, q.num_elements_flushed(),
-                                     q.num_overflows(), q.num_parked_for_credit(),
-                                     q.num_termination_rounds(), q.num_grants_sent()};
+      return std::array<uint64_t, 12>{q.message_counts().send, q.num_elements_flushed(),
+                                      q.num_overflows(), q.num_parked_for_credit(),
+                                      q.num_termination_rounds(), q.num_grants_sent(),
+                                      q.num_polls(), q.num_unproductive_polls(),
+                                      q.num_idle_flushes(), q.num_drain_targets(),
+                                      q.num_backlogged_sends(), q.num_terminate_calls()};
     });
-    std::array<uint64_t, 6> counters_sum{};
-    MPI_Reduce(counters.data(), counters_sum.data(), 6, MPI_UINT64_T, MPI_SUM, 0, m_comm);
-    // [time in exchanges/termination, time in the message-count allreduce, first idle]
-    double times[3] = {m_exchange_time, m_allreduce_time, m_first_idle};
-    double times_max[3];
-    double times_sum[3];
-    double times_min[3];
-    MPI_Reduce(times, times_max, 3, MPI_DOUBLE, MPI_MAX, 0, m_comm);
-    MPI_Reduce(times, times_sum, 3, MPI_DOUBLE, MPI_SUM, 0, m_comm);
-    MPI_Reduce(times, times_min, 3, MPI_DOUBLE, MPI_MIN, 0, m_comm);
+    std::array<uint64_t, 12> counters_sum{};
+    MPI_Reduce(counters.data(), counters_sum.data(), 12, MPI_UINT64_T, MPI_SUM, 0, m_comm);
+    uint64_t const peak_backlog_local = with_queue([](auto const& queue) -> uint64_t {
+      if constexpr (requires { queue.queue(); }) {
+        return queue.queue().peak_send_backlog();
+      } else {
+        return queue.peak_send_backlog();
+      }
+    });
+    uint64_t peak_backlog = 0;
+    MPI_Reduce(&peak_backlog_local, &peak_backlog, 1, MPI_UINT64_T, MPI_MAX, 0, m_comm);
+    // [time in exchanges/termination, time in the message-count allreduce, first idle, pre-exchange barrier]
+    double times[4] = {m_exchange_time, m_allreduce_time, m_first_idle, m_barrier_time};
+    double times_max[4];
+    double times_sum[4];
+    double times_min[4];
+    MPI_Reduce(times, times_max, 4, MPI_DOUBLE, MPI_MAX, 0, m_comm);
+    MPI_Reduce(times, times_sum, 4, MPI_DOUBLE, MPI_SUM, 0, m_comm);
+    MPI_Reduce(times, times_min, 4, MPI_DOUBLE, MPI_MIN, 0, m_comm);
     if (m_rank == 0) {
       double const p = m_size;
       fprintf(stderr,
@@ -249,6 +268,15 @@ class briefkasten_mailbox {
               counters_sum[0] ? double(counters_sum[1]) / counters_sum[0] : 0.0,
               (unsigned long long)counters_sum[2], (unsigned long long)counters_sum[3],
               (unsigned long long)counters_sum[5]);
+      // per rank and exchange (lockstep) or per rank (async)
+      double const per = p * double(m_count_exchanges ? m_count_exchanges : 1);
+      fprintf(stderr,
+              "havoqgt-briefkasten-detail barrier_time_max=%.2f barrier_time_mean=%.2f "
+              "polls=%.1f unproductive_polls=%.1f idle_flushes=%.1f drain_targets=%.1f "
+              "backlogged_sends=%.1f terminate_calls=%.1f mpi_sends=%.1f peak_send_backlog=%llu\n",
+              times_max[3], times_sum[3] / p, counters_sum[6] / per, counters_sum[7] / per,
+              counters_sum[8] / per, counters_sum[9] / per, counters_sum[10] / per,
+              counters_sum[11] / per, counters_sum[0] / per, (unsigned long long)peak_backlog);
     }
   }
 
@@ -293,6 +321,8 @@ class briefkasten_mailbox {
   double                            m_start          = 0.0;
   double                            m_first_idle     = -1.0;
   double                            m_exchange_time  = 0.0;
+  double                            m_barrier_time   = 0.0;
+  bool                              m_exchange_barrier = false;
   double                            m_allreduce_time = 0.0;
   uint64_t                          m_local_send  = 0;
   uint64_t                          m_local_bcast = 0;

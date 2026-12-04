@@ -60,6 +60,7 @@ class ygm_comm_mailbox {
     m_comm.stats_reset();
     m_print_stats = getenv("HAVOQGT_MAILBOX_STATS") != nullptr ||
                     getenv("HAVOQGT_YGM_STATS") != nullptr;
+    m_exchange_barrier = getenv("HAVOQGT_EXCHANGE_BARRIER") != nullptr;
     m_start = MPI_Wtime();
   }
 
@@ -126,11 +127,11 @@ class ygm_comm_mailbox {
     MPI_Reduce(waits, waits_max, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(waits, waits_sum, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     // [time in exchanges (barriers), time in the message-count allreduce]
-    double xtimes[2] = {m_exchange_time, m_allreduce_time};
-    double xtimes_max[2];
-    double xtimes_sum[2];
-    MPI_Reduce(xtimes, xtimes_max, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
-    MPI_Reduce(xtimes, xtimes_sum, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double xtimes[3] = {m_exchange_time, m_allreduce_time, m_barrier_time};
+    double xtimes_max[3];
+    double xtimes_sum[3];
+    MPI_Reduce(xtimes, xtimes_max, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(xtimes, xtimes_sum, 3, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     uint64_t counts[4] = {stats.get_async_count(), stats.get_isend_count(),
                           stats.get_isend_bytes(), stats.get_iallreduce_count()};
     uint64_t counts_sum[4];
@@ -144,7 +145,7 @@ class ygm_comm_mailbox {
               "waitsome_isend_irecv_max=%.2f waitsome_isend_irecv_mean=%.2f "
               "waitsome_iallreduce_max=%.2f waitsome_iallreduce_mean=%.2f "
               "asyncs=%llu isends=%llu isend_bytes=%llu bytes_per_isend=%.0f "
-              "asyncs_per_isend=%.1f iallreduces_rank0=%llu\n",
+              "asyncs_per_isend=%.1f iallreduces_rank0=%llu barrier_time_max=%.2f barrier_time_mean=%.2f\n",
               int(m_lockstep), total, times[0], -times[1],
               (unsigned long long)m_count_exchanges, xtimes_max[0], xtimes_sum[0] / p,
               xtimes_max[1], xtimes_sum[1] / p, waits_max[0], waits_sum[0] / p,
@@ -152,7 +153,7 @@ class ygm_comm_mailbox {
               (unsigned long long)counts_sum[1], (unsigned long long)counts_sum[2],
               counts_sum[1] ? double(counts_sum[2]) / counts_sum[1] : 0.0,
               counts_sum[1] ? double(counts_sum[0]) / counts_sum[1] : 0.0,
-              (unsigned long long)counts[3]);
+              (unsigned long long)counts[3], xtimes_max[2], xtimes_sum[2] / p);
     }
   }
 
@@ -193,6 +194,11 @@ class ygm_comm_mailbox {
 
   // collective; true if no rank sent anything since the previous exchange
   bool exchange() {
+    if (m_exchange_barrier) {
+      double const arrived = MPI_Wtime();
+      MPI_Barrier(MPI_COMM_WORLD);
+      m_barrier_time += MPI_Wtime() - arrived;
+    }
     double const start = MPI_Wtime();
     m_comm.barrier();
     double const quiet = MPI_Wtime();
@@ -219,6 +225,8 @@ class ygm_comm_mailbox {
   double                             m_start               = 0.0;
   double                             m_first_idle          = -1.0;
   double                             m_exchange_time       = 0.0;
+  double                             m_barrier_time        = 0.0;
+  bool                               m_exchange_barrier    = false;
   double                             m_allreduce_time      = 0.0;
   bool                               m_print_stats         = false;
   uint64_t                           m_count_exchanges     = 0;
