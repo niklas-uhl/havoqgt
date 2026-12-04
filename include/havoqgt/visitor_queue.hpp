@@ -26,6 +26,7 @@
 #include <havoqgt/ygm/mailbox_p2p_nlnr.hpp>
 #include <havoqgt/async_mailbox.hpp>
 #include <havoqgt/ygm_comm_mailbox.hpp>
+#include <havoqgt/briefkasten_mailbox.hpp>
 #include <memory>
 
 namespace havoqgt {
@@ -61,12 +62,16 @@ class visitor_queue {
   // diag/progress: the messaging layer is chosen at run time. HAVOQGT_MAILBOX=lockstep
   // (default: YGM's old mailbox_p2p_nlnr, lockstep exchanges), async (async_mailbox,
   // HAVOQGT_ASYNC_AGGREGATION messages per buffer, default 4096; also HAVOQGT_ASYNC_MAILBOX=1)
-  // or ygm (upstream ygm::comm, if available; routing from YGM_COMM_ROUTING).
+  // ygm (upstream ygm::comm, if available; routing from YGM_COMM_ROUTING) or briefkasten
+  // (BriefKAsten, if available; see briefkasten_mailbox.hpp).
   class mailbox_type {
     using nlnr_type  = ygm::mailbox_p2p_nlnr<visitor_type, mailbox_recv>;
     using async_type = async_mailbox<visitor_type, mailbox_recv>;
 #ifdef HAVOQGT_HAVE_YGM_COMM
     using ygm_type = ygm_comm_mailbox<visitor_type, mailbox_recv>;
+#endif
+#ifdef HAVOQGT_HAVE_BRIEFKASTEN
+    using briefkasten_type = briefkasten_mailbox<visitor_type, mailbox_recv>;
 #endif
 
    public:
@@ -88,6 +93,12 @@ class visitor_queue {
 #else
         throw std::runtime_error("HAVOQGT_MAILBOX=ygm: built without upstream YGM");
 #endif
+      } else if (kind == "briefkasten") {
+#ifdef HAVOQGT_HAVE_BRIEFKASTEN
+        m_briefkasten = std::make_unique<briefkasten_type>(recv);
+#else
+        throw std::runtime_error("HAVOQGT_MAILBOX=briefkasten: built without BriefKAsten");
+#endif
       } else if (kind == "lockstep") {
         m_nlnr = std::make_unique<nlnr_type>(recv, ygm_batch);
       } else {
@@ -100,6 +111,9 @@ class visitor_queue {
 #ifdef HAVOQGT_HAVE_YGM_COMM
       if (m_ygm) return fn(*m_ygm);
 #endif
+#ifdef HAVOQGT_HAVE_BRIEFKASTEN
+      if (m_briefkasten) return fn(*m_briefkasten);
+#endif
       if (m_async) return fn(*m_async);
       return fn(*m_nlnr);
     }
@@ -107,6 +121,9 @@ class visitor_queue {
     decltype(auto) dispatch(Function&& fn) const {
 #ifdef HAVOQGT_HAVE_YGM_COMM
       if (m_ygm) return fn(*m_ygm);
+#endif
+#ifdef HAVOQGT_HAVE_BRIEFKASTEN
+      if (m_briefkasten) return fn(*m_briefkasten);
 #endif
       if (m_async) return fn(*m_async);
       return fn(*m_nlnr);
@@ -126,6 +143,9 @@ class visitor_queue {
     void poll() {
 #ifdef HAVOQGT_HAVE_YGM_COMM
       if (m_ygm) m_ygm->poll();
+#endif
+#ifdef HAVOQGT_HAVE_BRIEFKASTEN
+      if (m_briefkasten) m_briefkasten->poll();
 #endif
       if (m_async) m_async->poll();
     }
@@ -150,6 +170,9 @@ class visitor_queue {
     std::unique_ptr<async_type> m_async;
 #ifdef HAVOQGT_HAVE_YGM_COMM
     std::unique_ptr<ygm_type> m_ygm;
+#endif
+#ifdef HAVOQGT_HAVE_BRIEFKASTEN
+    std::unique_ptr<briefkasten_type> m_briefkasten;
 #endif
   };
 
