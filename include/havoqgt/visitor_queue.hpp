@@ -63,7 +63,9 @@ class visitor_queue {
   // (default: YGM's old mailbox_p2p_nlnr, lockstep exchanges), async (async_mailbox,
   // HAVOQGT_ASYNC_AGGREGATION messages per buffer, default 4096; also HAVOQGT_ASYNC_MAILBOX=1)
   // ygm (upstream ygm::comm, if available; routing from YGM_COMM_ROUTING) or briefkasten
-  // (BriefKAsten, if available; see briefkasten_mailbox.hpp).
+  // (BriefKAsten, if available; see briefkasten_mailbox.hpp). ygm and briefkasten are asynchronous
+  // unless HAVOQGT_LOCKSTEP=1, which exchanges in lockstep as the default mailbox does (batch:
+  // YGM_BATCH_SIZE bytes).
   class mailbox_type {
     using nlnr_type  = ygm::mailbox_p2p_nlnr<visitor_type, mailbox_recv>;
     using async_type = async_mailbox<visitor_type, mailbox_recv>;
@@ -76,6 +78,8 @@ class visitor_queue {
 
    public:
     mailbox_type(mailbox_recv recv, int ygm_batch) {
+      char const* lockstep_env = getenv("HAVOQGT_LOCKSTEP");
+      bool const  lockstep     = lockstep_env != nullptr && atoi(lockstep_env) != 0;
       std::string kind = "lockstep";
       if (char const* env = getenv("HAVOQGT_MAILBOX")) {
         kind = env;
@@ -89,13 +93,13 @@ class visitor_queue {
             recv, aggregation != nullptr ? std::max(1, atoi(aggregation)) : 4096);
       } else if (kind == "ygm") {
 #ifdef HAVOQGT_HAVE_YGM_COMM
-        m_ygm = std::make_unique<ygm_type>(recv);
+        m_ygm = std::make_unique<ygm_type>(recv, lockstep, std::size_t(ygm_batch));
 #else
         throw std::runtime_error("HAVOQGT_MAILBOX=ygm: built without upstream YGM");
 #endif
       } else if (kind == "briefkasten") {
 #ifdef HAVOQGT_HAVE_BRIEFKASTEN
-        m_briefkasten = std::make_unique<briefkasten_type>(recv);
+        m_briefkasten = std::make_unique<briefkasten_type>(recv, lockstep, std::size_t(ygm_batch));
 #else
         throw std::runtime_error("HAVOQGT_MAILBOX=briefkasten: built without BriefKAsten");
 #endif

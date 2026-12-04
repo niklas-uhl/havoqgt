@@ -1,7 +1,11 @@
 // diag/progress: visitor_queue's mailbox interface on BriefKAsten's BufferedMessageQueue, flat
 // or with grid indirection (HAVOQGT_BRIEFKASTEN_GRID=1). HAVOQGT_BRIEFKASTEN_THRESHOLD sets the
 // aggregation threshold in bytes, HAVOQGT_BRIEFKASTEN_FLOW_CONTROL=0 turns flow control off;
-// unset, BriefKAsten's defaults apply. Termination is BriefKAsten's terminate().
+// HAVOQGT_BRIEFKASTEN_GLOBAL_THRESHOLD (bytes over all destinations) flushes on the total, as
+// YGM does; unset, BriefKAsten's defaults apply. Termination is BriefKAsten's terminate().
+// lockstep: as HavoqGT's bundled mailbox, received visitors are held back until a collective
+// exchange (terminate() in synchronous mode), started when a rank has sent batch_bytes or is
+// idle; the traversal ends after an exchange that carried no message.
 // Compiled only when <briefkasten/queue_builder.hpp> is on the include path.
 #ifndef HAVOQGT_BRIEFKASTEN_MAILBOX_HPP_INCLUDED
 #define HAVOQGT_BRIEFKASTEN_MAILBOX_HPP_INCLUDED
@@ -23,6 +27,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace havoqgt {
 
@@ -55,13 +60,17 @@ class briefkasten_mailbox {
   using grid_type = decltype(make_grid(MPI_COMM_NULL, {}));
 
  public:
-  briefkasten_mailbox(RecvHandlerFunc recv_func) : m_recv_func(recv_func) {
+  briefkasten_mailbox(RecvHandlerFunc recv_func, bool lockstep, std::size_t batch_bytes)
+      : m_recv_func(recv_func), m_lockstep(lockstep), m_batch_bytes(batch_bytes) {
     MPI_Comm_dup(MPI_COMM_WORLD, &m_comm);
     MPI_Comm_rank(m_comm, &m_rank);
     MPI_Comm_size(m_comm, &m_size);
     briefkasten::Config config;
     if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_THRESHOLD")) {
       config.local_threshold_bytes = std::strtoull(env, nullptr, 10);
+    }
+    if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_GLOBAL_THRESHOLD")) {
+      config.global_threshold_bytes = std::strtoull(env, nullptr, 10);
     }
     if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_FLOW_CONTROL");
         env != nullptr && atoi(env) == 0) {
@@ -72,6 +81,9 @@ class briefkasten_mailbox {
       m_grid.emplace([&] { return make_grid(m_comm, config); });
     } else {
       m_flat.emplace([&] { return make_flat(m_comm, config); });
+    }
+    if (m_lockstep) {
+      with_queue([](auto& queue) { queue.synchronous_mode(); });
     }
   }
 
@@ -91,6 +103,7 @@ class briefkasten_mailbox {
       return;
     }
     post(static_cast<int>(dest), data);
+    if (m_lockstep && m_round_bytes >= m_batch_bytes) exchange();
   }
 
   void send_bcast(Data const& data) {
@@ -100,6 +113,7 @@ class briefkasten_mailbox {
         post(dest, data);
       }
     }
+    if (m_lockstep && m_round_bytes >= m_batch_bytes) exchange();
   }
 
   void poll() {
@@ -108,13 +122,15 @@ class briefkasten_mailbox {
 
   // Called by idle ranks only. True once no message is left anywhere.
   bool global_empty() {
+    if (m_lockstep) return exchange();
     return with_queue([&](auto& queue) { return queue.terminate(handler()); });
   }
 
   uint64_t count_exchanges() const {
+    if (m_lockstep) return m_count_exchanges;
     return with_queue([](auto const& queue) { return queue.num_termination_rounds(); });
   }
-  uint64_t last_exchange_total() const { return 0; }
+  uint64_t last_exchange_total() const { return m_last_exchange_total; }
   uint64_t local_sends() const { return m_local_send; }
   uint64_t local_bcasts() const { return m_local_bcast; }
 
@@ -130,7 +146,25 @@ class briefkasten_mailbox {
     return fn(m_flat->queue);
   }
 
+  // collective; true if no rank sent anything since the previous exchange
+  bool exchange() {
+    with_queue([&](auto& queue) {
+      while (!queue.terminate(handler())) {
+      }
+    });
+    MPI_Allreduce(&m_round_messages, &m_last_exchange_total, 1, MPI_UINT64_T, MPI_SUM, m_comm);
+    ++m_count_exchanges;
+    m_round_bytes    = 0;
+    m_round_messages = 0;
+    std::vector<Data> held;
+    held.swap(m_held);
+    for (auto const& data : held) m_recv_func(this, false, data);
+    return m_last_exchange_total == 0;
+  }
+
   void post(int dest, Data const& data) {
+    m_round_bytes += sizeof(Data);
+    ++m_round_messages;
     uint64_t words[2];
     std::memcpy(words, &data, sizeof(Data));
     with_queue([&](auto& queue) {
@@ -144,7 +178,11 @@ class briefkasten_mailbox {
         uint64_t const words[2] = {first, second};
         Data           data;
         std::memcpy(&data, words, sizeof(Data));
-        m_recv_func(this, false, data);
+        if (m_lockstep) {
+          m_held.push_back(data);
+        } else {
+          m_recv_func(this, false, data);
+        }
       }
     };
   }
@@ -155,6 +193,13 @@ class briefkasten_mailbox {
   int                               m_size = 0;
   std::optional<holder<flat_type>>  m_flat;
   std::optional<holder<grid_type>>  m_grid;
+  bool                              m_lockstep;
+  std::size_t                       m_batch_bytes;
+  std::vector<Data>                 m_held;
+  std::size_t                       m_round_bytes         = 0;
+  uint64_t                          m_round_messages      = 0;
+  uint64_t                          m_count_exchanges     = 0;
+  uint64_t                          m_last_exchange_total = 0;
   uint64_t                          m_local_send  = 0;
   uint64_t                          m_local_bcast = 0;
 };
