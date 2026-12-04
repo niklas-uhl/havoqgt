@@ -6,7 +6,8 @@
 // flushes: local, the destination posted to, BriefKAsten's default; global, all; largest).
 // HAVOQGT_BRIEFKASTEN_POLL_FLUSH=1 also flushes the largest buffer on every poll, as
 // ygm::comm::local_progress() flushes one buffer (flat only). Unset, BriefKAsten's defaults
-// apply. HAVOQGT_BRIEFKASTEN_REQUEST_SLOTS sets the number of send/receive slots (default 8).
+// apply. HAVOQGT_BRIEFKASTEN_SEND_BACKLOG sets the sender's FIFO backlog (flow control sets it to 0 otherwise, and
+// buffers beyond the free slots park per destination). HAVOQGT_BRIEFKASTEN_REQUEST_SLOTS sets the number of send/receive slots (default 8).
 // Termination is BriefKAsten's terminate(). HAVOQGT_MAILBOX_STATS=1 prints counters. HAVOQGT_EXCHANGE_BARRIER=1
 // (lockstep) enters each exchange through a timed MPI_Barrier: waiting for the slowest rank vs the exchange itself.
 // lockstep: as HavoqGT's bundled mailbox, received visitors are held back until a collective
@@ -78,6 +79,9 @@ class briefkasten_mailbox {
     briefkasten::Config config;
     if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_THRESHOLD")) {
       config.local_threshold_bytes = std::strtoull(env, nullptr, 10);
+    }
+    if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_SEND_BACKLOG")) {
+      config.send_backlog_capacity = std::strtoull(env, nullptr, 10);
     }
     if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_REQUEST_SLOTS")) {
       config.num_request_slots = std::strtoull(env, nullptr, 10);
