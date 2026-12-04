@@ -2,9 +2,13 @@
 // or with grid indirection (HAVOQGT_BRIEFKASTEN_GRID=1). HAVOQGT_BRIEFKASTEN_THRESHOLD sets the
 // aggregation threshold in bytes, HAVOQGT_BRIEFKASTEN_FLOW_CONTROL=0 turns flow control off;
 // HAVOQGT_BRIEFKASTEN_GLOBAL_THRESHOLD (bytes over all destinations) flushes on the total, as
-// YGM does; unset, BriefKAsten's defaults apply. Termination is BriefKAsten's terminate().
+// YGM does, together with HAVOQGT_BRIEFKASTEN_FLUSH_STRATEGY (which buffer a global overflow
+// flushes: local, the destination posted to, BriefKAsten's default; global, all; largest).
+// HAVOQGT_BRIEFKASTEN_POLL_FLUSH=1 also flushes the largest buffer on every poll, as
+// ygm::comm::local_progress() flushes one buffer (flat only). Unset, BriefKAsten's defaults
+// apply. Termination is BriefKAsten's terminate(). HAVOQGT_MAILBOX_STATS=1 prints counters.
 // lockstep: as HavoqGT's bundled mailbox, received visitors are held back until a collective
-// exchange (terminate() in synchronous mode), started when a rank has sent batch_bytes or is
+// exchange (terminate() in synchronous mode), started when a rank has sent batch messages or is
 // idle; the traversal ends after an exchange that carried no message.
 // Compiled only when <briefkasten/queue_builder.hpp> is on the include path.
 #ifndef HAVOQGT_BRIEFKASTEN_MAILBOX_HPP_INCLUDED
@@ -20,10 +24,14 @@
 #include <kamping/types/unsafe/tuple.hpp>  // MPI type of the wire tuple
 #include <mpi.h>
 
+#include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -60,8 +68,8 @@ class briefkasten_mailbox {
   using grid_type = decltype(make_grid(MPI_COMM_NULL, {}));
 
  public:
-  briefkasten_mailbox(RecvHandlerFunc recv_func, bool lockstep, std::size_t batch_bytes)
-      : m_recv_func(recv_func), m_lockstep(lockstep), m_batch_bytes(batch_bytes) {
+  briefkasten_mailbox(RecvHandlerFunc recv_func, bool lockstep, std::size_t batch)
+      : m_recv_func(recv_func), m_lockstep(lockstep), m_batch(batch) {
     MPI_Comm_dup(MPI_COMM_WORLD, &m_comm);
     MPI_Comm_rank(m_comm, &m_rank);
     MPI_Comm_size(m_comm, &m_size);
@@ -72,6 +80,22 @@ class briefkasten_mailbox {
     if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_GLOBAL_THRESHOLD")) {
       config.global_threshold_bytes = std::strtoull(env, nullptr, 10);
     }
+    if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_FLUSH_STRATEGY")) {
+      std::string const strategy = env;
+      if (strategy == "local") {
+        config.flush_strategy = briefkasten::FlushStrategy::local;
+      } else if (strategy == "global") {
+        config.flush_strategy = briefkasten::FlushStrategy::global;
+      } else if (strategy == "largest") {
+        config.flush_strategy = briefkasten::FlushStrategy::largest;
+      } else {
+        throw std::runtime_error("unknown HAVOQGT_BRIEFKASTEN_FLUSH_STRATEGY: " + strategy);
+      }
+    }
+    if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_POLL_FLUSH")) {
+      m_poll_flush = atoi(env) != 0;
+    }
+    m_print_stats = getenv("HAVOQGT_MAILBOX_STATS") != nullptr;
     if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_FLOW_CONTROL");
         env != nullptr && atoi(env) == 0) {
       config.num_credit_buffers = 0;
@@ -85,6 +109,7 @@ class briefkasten_mailbox {
     if (m_lockstep) {
       with_queue([](auto& queue) { queue.synchronous_mode(); });
     }
+    m_start = MPI_Wtime();
   }
 
   ~briefkasten_mailbox() {
@@ -103,7 +128,7 @@ class briefkasten_mailbox {
       return;
     }
     post(static_cast<int>(dest), data);
-    if (m_lockstep && m_round_bytes >= m_batch_bytes) exchange();
+    if (m_lockstep && m_round_messages >= m_batch) exchange();
   }
 
   void send_bcast(Data const& data) {
@@ -113,17 +138,31 @@ class briefkasten_mailbox {
         post(dest, data);
       }
     }
-    if (m_lockstep && m_round_bytes >= m_batch_bytes) exchange();
+    if (m_lockstep && m_round_messages >= m_batch) exchange();
   }
 
   void poll() {
-    with_queue([&](auto& queue) { queue.poll(handler()); });
+    with_queue([&](auto& queue) {
+      queue.poll(handler());
+      if constexpr (requires { queue.flush_largest_buffer(); }) {
+        if (m_poll_flush) queue.flush_largest_buffer();
+      }
+    });
   }
 
   // Called by idle ranks only. True once no message is left anywhere.
   bool global_empty() {
-    if (m_lockstep) return exchange();
-    return with_queue([&](auto& queue) { return queue.terminate(handler()); });
+    if (m_first_idle < 0) m_first_idle = MPI_Wtime() - m_start;
+    bool done = false;
+    if (m_lockstep) {
+      done = exchange();
+    } else {
+      double const start = MPI_Wtime();
+      done = with_queue([&](auto& queue) { return queue.terminate(handler()); });
+      m_exchange_time += MPI_Wtime() - start;
+    }
+    if (done && m_print_stats) print_stats();
+    return done;
   }
 
   uint64_t count_exchanges() const {
@@ -148,13 +187,16 @@ class briefkasten_mailbox {
 
   // collective; true if no rank sent anything since the previous exchange
   bool exchange() {
+    double const start = MPI_Wtime();
     with_queue([&](auto& queue) {
       while (!queue.terminate(handler())) {
       }
     });
+    double const terminated = MPI_Wtime();
     MPI_Allreduce(&m_round_messages, &m_last_exchange_total, 1, MPI_UINT64_T, MPI_SUM, m_comm);
+    m_exchange_time += terminated - start;
+    m_allreduce_time += MPI_Wtime() - terminated;
     ++m_count_exchanges;
-    m_round_bytes    = 0;
     m_round_messages = 0;
     std::vector<Data> held;
     held.swap(m_held);
@@ -162,8 +204,50 @@ class briefkasten_mailbox {
     return m_last_exchange_total == 0;
   }
 
+  // collective; rank 0 prints
+  void print_stats() {
+    double const total = MPI_Wtime() - m_start;
+    // the transport's counters: the inner queue under indirection
+    auto counters = with_queue([](auto const& queue) {
+      auto const& q = [&]() -> auto const& {
+        if constexpr (requires { queue.queue(); }) {
+          return queue.queue();
+        } else {
+          return queue;
+        }
+      }();
+      return std::array<uint64_t, 5>{q.message_counts().send, q.num_elements_flushed(),
+                                     q.num_overflows(), q.num_parked_for_credit(),
+                                     q.num_termination_rounds()};
+    });
+    std::array<uint64_t, 5> counters_sum{};
+    MPI_Reduce(counters.data(), counters_sum.data(), 5, MPI_UINT64_T, MPI_SUM, 0, m_comm);
+    // [time in exchanges/termination, time in the message-count allreduce, first idle]
+    double times[3] = {m_exchange_time, m_allreduce_time, m_first_idle};
+    double times_max[3];
+    double times_sum[3];
+    double times_min[3];
+    MPI_Reduce(times, times_max, 3, MPI_DOUBLE, MPI_MAX, 0, m_comm);
+    MPI_Reduce(times, times_sum, 3, MPI_DOUBLE, MPI_SUM, 0, m_comm);
+    MPI_Reduce(times, times_min, 3, MPI_DOUBLE, MPI_MIN, 0, m_comm);
+    if (m_rank == 0) {
+      double const p = m_size;
+      fprintf(stderr,
+              "havoqgt-briefkasten-stats lockstep=%d total=%.2f idle_first=%.2f idle_last=%.2f "
+              "exchanges=%llu exchange_time_max=%.2f exchange_time_mean=%.2f "
+              "count_allreduce_time_max=%.2f count_allreduce_time_mean=%.2f "
+              "termination_rounds_rank0=%llu mpi_sends=%llu elements=%llu "
+              "elements_per_send=%.1f overflows=%llu credit_deferrals=%llu\n",
+              int(m_lockstep), total, times_min[2], times_max[2],
+              (unsigned long long)m_count_exchanges, times_max[0], times_sum[0] / p,
+              times_max[1], times_sum[1] / p, (unsigned long long)counters[4],
+              (unsigned long long)counters_sum[0], (unsigned long long)counters_sum[1],
+              counters_sum[0] ? double(counters_sum[1]) / counters_sum[0] : 0.0,
+              (unsigned long long)counters_sum[2], (unsigned long long)counters_sum[3]);
+    }
+  }
+
   void post(int dest, Data const& data) {
-    m_round_bytes += sizeof(Data);
     ++m_round_messages;
     uint64_t words[2];
     std::memcpy(words, &data, sizeof(Data));
@@ -194,12 +278,17 @@ class briefkasten_mailbox {
   std::optional<holder<flat_type>>  m_flat;
   std::optional<holder<grid_type>>  m_grid;
   bool                              m_lockstep;
-  std::size_t                       m_batch_bytes;
+  std::size_t                       m_batch;
   std::vector<Data>                 m_held;
-  std::size_t                       m_round_bytes         = 0;
   uint64_t                          m_round_messages      = 0;
   uint64_t                          m_count_exchanges     = 0;
   uint64_t                          m_last_exchange_total = 0;
+  bool                              m_poll_flush  = false;
+  bool                              m_print_stats = false;
+  double                            m_start          = 0.0;
+  double                            m_first_idle     = -1.0;
+  double                            m_exchange_time  = 0.0;
+  double                            m_allreduce_time = 0.0;
   uint64_t                          m_local_send  = 0;
   uint64_t                          m_local_bcast = 0;
 };

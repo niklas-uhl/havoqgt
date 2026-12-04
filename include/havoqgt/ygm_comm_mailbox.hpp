@@ -47,17 +47,19 @@ class ygm_comm_mailbox {
 
  public:
   // lockstep: as HavoqGT's bundled mailbox, received visitors are held back until a collective
-  // exchange (a ygm::comm::barrier), started when a rank has sent batch_bytes or is idle; the
+  // exchange (a ygm::comm::barrier), started when a rank has sent batch messages or is idle; the
   // traversal ends after an exchange that carried no message. Otherwise received visitors go
   // into the visitor queue at once, and the traversal ends in a single barrier.
-  ygm_comm_mailbox(RecvHandlerFunc recv_func, bool lockstep, std::size_t batch_bytes)
+  ygm_comm_mailbox(RecvHandlerFunc recv_func, bool lockstep, std::size_t batch)
       : m_recv_func(recv_func),
         m_comm(ygm_comm_world()),
         m_lockstep(lockstep),
-        m_batch_bytes(batch_bytes) {
+        m_batch(batch) {
     m_self = m_comm.make_ygm_ptr(*this);
     m_comm.barrier();  // every rank has registered its ygm_ptr before any message
     m_comm.stats_reset();
+    m_print_stats = getenv("HAVOQGT_MAILBOX_STATS") != nullptr ||
+                    getenv("HAVOQGT_YGM_STATS") != nullptr;
     m_start = MPI_Wtime();
   }
 
@@ -75,7 +77,7 @@ class ygm_comm_mailbox {
       return;
     }
     post(dest, data);
-    if (m_lockstep && m_round_bytes >= m_batch_bytes) exchange();
+    if (m_lockstep && m_round_messages >= m_batch) exchange();
   }
 
   void send_bcast(Data const& data) {
@@ -83,7 +85,7 @@ class ygm_comm_mailbox {
     for (int dest = 0; dest < m_comm.size(); ++dest) {
       if (dest != m_comm.rank()) post(dest, data);
     }
-    if (m_lockstep && m_round_bytes >= m_batch_bytes) exchange();
+    if (m_lockstep && m_round_messages >= m_batch) exchange();
   }
 
   void poll() { m_comm.local_progress(); }
@@ -93,13 +95,14 @@ class ygm_comm_mailbox {
     if (m_lockstep) {
       if (m_first_idle < 0) m_first_idle = MPI_Wtime() - m_start;
       bool const done = exchange();
-      if (done && getenv("HAVOQGT_YGM_STATS") != nullptr) print_stats(m_first_idle);
+      if (done && m_print_stats) print_stats(m_first_idle);
       return done;
     }
     double const idle = MPI_Wtime() - m_start;
     m_comm.barrier();
+    m_exchange_time += MPI_Wtime() - m_start - idle;
     ++m_count_exchanges;
-    if (getenv("HAVOQGT_YGM_STATS") != nullptr) print_stats(idle);
+    if (m_print_stats) print_stats(idle);
     return true;
   }
 
@@ -108,7 +111,7 @@ class ygm_comm_mailbox {
   uint64_t local_sends() const { return m_local_send; }
   uint64_t local_bcasts() const { return m_local_bcast; }
 
-  // HAVOQGT_YGM_STATS: YGM's counters for this traversal (collective; rank 0 prints), plus
+  // HAVOQGT_MAILBOX_STATS (or HAVOQGT_YGM_STATS): YGM's counters for this traversal (collective; rank 0 prints), plus
   // when ranks first went idle (async: entered the barrier they stay in until quiescence)
   void print_stats(double idle) {
     auto const& stats = m_comm.stats();
@@ -122,6 +125,12 @@ class ygm_comm_mailbox {
     double waits_sum[2];
     MPI_Reduce(waits, waits_max, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(waits, waits_sum, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    // [time in exchanges (barriers), time in the message-count allreduce]
+    double xtimes[2] = {m_exchange_time, m_allreduce_time};
+    double xtimes_max[2];
+    double xtimes_sum[2];
+    MPI_Reduce(xtimes, xtimes_max, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(xtimes, xtimes_sum, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     uint64_t counts[4] = {stats.get_async_count(), stats.get_isend_count(),
                           stats.get_isend_bytes(), stats.get_iallreduce_count()};
     uint64_t counts_sum[4];
@@ -130,12 +139,15 @@ class ygm_comm_mailbox {
       double const p = m_comm.size();
       fprintf(stderr,
               "havoqgt-ygm-stats lockstep=%d total=%.2f idle_first=%.2f idle_last=%.2f "
-              "exchanges=%llu waitsome_isend_irecv_max=%.2f waitsome_isend_irecv_mean=%.2f "
+              "exchanges=%llu exchange_time_max=%.2f exchange_time_mean=%.2f "
+              "count_allreduce_time_max=%.2f count_allreduce_time_mean=%.2f "
+              "waitsome_isend_irecv_max=%.2f waitsome_isend_irecv_mean=%.2f "
               "waitsome_iallreduce_max=%.2f waitsome_iallreduce_mean=%.2f "
               "asyncs=%llu isends=%llu isend_bytes=%llu bytes_per_isend=%.0f "
               "asyncs_per_isend=%.1f iallreduces_rank0=%llu\n",
               int(m_lockstep), total, times[0], -times[1],
-              (unsigned long long)m_count_exchanges, waits_max[0], waits_sum[0] / p,
+              (unsigned long long)m_count_exchanges, xtimes_max[0], xtimes_sum[0] / p,
+              xtimes_max[1], xtimes_sum[1] / p, waits_max[0], waits_sum[0] / p,
               waits_max[1], waits_sum[1] / p, (unsigned long long)counts_sum[0],
               (unsigned long long)counts_sum[1], (unsigned long long)counts_sum[2],
               counts_sum[1] ? double(counts_sum[2]) / counts_sum[1] : 0.0,
@@ -146,7 +158,6 @@ class ygm_comm_mailbox {
 
  private:
   void post(int dest, Data const& data) {
-    m_round_bytes += sizeof(Data);
     ++m_round_messages;
     uint64_t words[2];
     std::memcpy(words, &data, sizeof(Data));
@@ -182,10 +193,13 @@ class ygm_comm_mailbox {
 
   // collective; true if no rank sent anything since the previous exchange
   bool exchange() {
+    double const start = MPI_Wtime();
     m_comm.barrier();
+    double const quiet = MPI_Wtime();
     m_last_exchange_total = m_comm.all_reduce_sum(m_round_messages);
+    m_exchange_time += quiet - start;
+    m_allreduce_time += MPI_Wtime() - quiet;
     ++m_count_exchanges;
-    m_round_bytes    = 0;
     m_round_messages = 0;
     std::vector<Data> held;
     held.swap(m_held);
@@ -196,15 +210,17 @@ class ygm_comm_mailbox {
   RecvHandlerFunc                    m_recv_func;
   ::ygm::comm&                       m_comm;
   bool                               m_lockstep;
-  std::size_t                        m_batch_bytes;
+  std::size_t                       m_batch;
   ::ygm::ygm_ptr<ygm_comm_mailbox>   m_self;
   std::function<void()>              m_drain;
   bool                               m_drain_scheduled = false;
   std::vector<Data>                  m_held;
-  std::size_t                        m_round_bytes         = 0;
   uint64_t                           m_round_messages      = 0;
   double                             m_start               = 0.0;
   double                             m_first_idle          = -1.0;
+  double                             m_exchange_time       = 0.0;
+  double                             m_allreduce_time      = 0.0;
+  bool                               m_print_stats         = false;
   uint64_t                           m_count_exchanges     = 0;
   uint64_t                           m_last_exchange_total = 0;
   uint64_t                           m_local_send          = 0;

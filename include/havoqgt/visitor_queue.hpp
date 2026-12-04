@@ -65,7 +65,7 @@ class visitor_queue {
   // ygm (upstream ygm::comm, if available; routing from YGM_COMM_ROUTING) or briefkasten
   // (BriefKAsten, if available; see briefkasten_mailbox.hpp). ygm and briefkasten are asynchronous
   // unless HAVOQGT_LOCKSTEP=1, which exchanges in lockstep as the default mailbox does (batch:
-  // YGM_BATCH_SIZE bytes).
+  // YGM_BATCH_SIZE messages, as the default mailbox counts them).
   class mailbox_type {
     using nlnr_type  = ygm::mailbox_p2p_nlnr<visitor_type, mailbox_recv>;
     using async_type = async_mailbox<visitor_type, mailbox_recv>;
