@@ -17,7 +17,7 @@ namespace havoqgt {
 class exchange_histogram {
  public:
   // per-exchange counters of this rank (BriefKAsten only), named by print()'s counter_names
-  static constexpr int num_counters = 8;
+  static constexpr int num_counters = 14;
   using counters = std::array<uint64_t, num_counters>;
 
   void record(uint64_t global_messages, double seconds, counters const& c = {}) {
@@ -86,7 +86,9 @@ class exchange_histogram {
  public:
   static constexpr char const* counter_names[num_counters] = {
       "sent_this_round", "pending_at_start", "mpi_sends", "termination_rounds",
-      "polls",           "grants_sent",      "parked_for_credit", "overflows"};
+      "polls",           "grants_sent",      "parked_for_credit", "overflows",
+      "send_wait_us",    "drain_us",         "count_wait_us",     "send_wait_polls",
+      "count_wait_polls", "send_wait_outstanding"};
 };
 
 }  // namespace havoqgt

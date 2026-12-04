@@ -207,10 +207,23 @@ class briefkasten_mailbox {
           return queue;
         }
       }();
-      return exchange_histogram::counters{m_round_messages,        q.pending_elements(),
-                                          q.message_counts().send, q.num_termination_rounds(),
-                                          q.num_polls(),           q.num_grants_sent(),
-                                          q.num_parked_for_credit(), q.num_overflows()};
+      exchange_histogram::counters c{m_round_messages,        q.pending_elements(),
+                                     q.message_counts().send, q.num_termination_rounds(),
+                                     q.num_polls(),           q.num_grants_sent(),
+                                     q.num_parked_for_credit(), q.num_overflows()};
+      // BriefKAsten diag/sender-test-some: terminate()'s phases (the counting time includes the drain)
+      if constexpr (requires { q.terminate_wait_times(); }) {
+        auto const [send_wait, count_wait] = q.terminate_wait_times();
+        auto const drain                   = q.drain_time();
+        auto const counts                  = q.terminate_wait_counts();
+        c[8]  = uint64_t(send_wait * 1e6);
+        c[9]  = uint64_t(drain * 1e6);
+        c[10] = uint64_t((count_wait - drain) * 1e6);
+        c[11] = counts[0];
+        c[12] = counts[1];
+        c[13] = counts[2];
+      }
+      return c;
     });
   }
 
