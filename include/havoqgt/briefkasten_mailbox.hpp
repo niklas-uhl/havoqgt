@@ -198,7 +198,24 @@ class briefkasten_mailbox {
   }
 
   // collective; true if no rank sent anything since the previous exchange
+  exchange_histogram::counters exchange_counters() const {
+    return with_queue([&](auto const& queue) {
+      auto const& q = [&]() -> auto const& {
+        if constexpr (requires { queue.queue(); }) {
+          return queue.queue();
+        } else {
+          return queue;
+        }
+      }();
+      return exchange_histogram::counters{m_round_messages,        q.pending_elements(),
+                                          q.message_counts().send, q.num_termination_rounds(),
+                                          q.num_polls(),           q.num_grants_sent(),
+                                          q.num_parked_for_credit(), q.num_overflows()};
+    });
+  }
+
   bool exchange() {
+    auto const before = exchange_counters();
     if (m_exchange_barrier) {
       double const arrived = MPI_Wtime();
       MPI_Barrier(m_comm);
@@ -210,9 +227,13 @@ class briefkasten_mailbox {
       }
     });
     double const terminated = MPI_Wtime();
+    auto counters = exchange_counters();
+    counters[0] = before[0];  // sent this round
+    counters[1] = before[1];  // pending when the exchange started
+    for (int k = 2; k < exchange_histogram::num_counters; ++k) counters[k] -= before[k];
     MPI_Allreduce(&m_round_messages, &m_last_exchange_total, 1, MPI_UINT64_T, MPI_SUM, m_comm);
     m_exchange_time += terminated - start;
-    m_histogram.record(m_last_exchange_total, terminated - start);
+    m_histogram.record(m_last_exchange_total, terminated - start, counters);
     m_allreduce_time += MPI_Wtime() - terminated;
     ++m_count_exchanges;
     m_round_messages = 0;
