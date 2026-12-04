@@ -6,7 +6,8 @@
 // flushes: local, the destination posted to, BriefKAsten's default; global, all; largest).
 // HAVOQGT_BRIEFKASTEN_POLL_FLUSH=1 also flushes the largest buffer on every poll, as
 // ygm::comm::local_progress() flushes one buffer (flat only). Unset, BriefKAsten's defaults
-// apply. Termination is BriefKAsten's terminate(). HAVOQGT_MAILBOX_STATS=1 prints counters.
+// apply. HAVOQGT_BRIEFKASTEN_REQUEST_SLOTS sets the number of send/receive slots (default 8).
+// Termination is BriefKAsten's terminate(). HAVOQGT_MAILBOX_STATS=1 prints counters.
 // lockstep: as HavoqGT's bundled mailbox, received visitors are held back until a collective
 // exchange (terminate() in synchronous mode), started when a rank has sent batch messages or is
 // idle; the traversal ends after an exchange that carried no message.
@@ -76,6 +77,9 @@ class briefkasten_mailbox {
     briefkasten::Config config;
     if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_THRESHOLD")) {
       config.local_threshold_bytes = std::strtoull(env, nullptr, 10);
+    }
+    if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_REQUEST_SLOTS")) {
+      config.num_request_slots = std::strtoull(env, nullptr, 10);
     }
     if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_GLOBAL_THRESHOLD")) {
       config.global_threshold_bytes = std::strtoull(env, nullptr, 10);
@@ -216,12 +220,12 @@ class briefkasten_mailbox {
           return queue;
         }
       }();
-      return std::array<uint64_t, 5>{q.message_counts().send, q.num_elements_flushed(),
+      return std::array<uint64_t, 6>{q.message_counts().send, q.num_elements_flushed(),
                                      q.num_overflows(), q.num_parked_for_credit(),
-                                     q.num_termination_rounds()};
+                                     q.num_termination_rounds(), q.num_grants_sent()};
     });
-    std::array<uint64_t, 5> counters_sum{};
-    MPI_Reduce(counters.data(), counters_sum.data(), 5, MPI_UINT64_T, MPI_SUM, 0, m_comm);
+    std::array<uint64_t, 6> counters_sum{};
+    MPI_Reduce(counters.data(), counters_sum.data(), 6, MPI_UINT64_T, MPI_SUM, 0, m_comm);
     // [time in exchanges/termination, time in the message-count allreduce, first idle]
     double times[3] = {m_exchange_time, m_allreduce_time, m_first_idle};
     double times_max[3];
@@ -237,13 +241,14 @@ class briefkasten_mailbox {
               "exchanges=%llu exchange_time_max=%.2f exchange_time_mean=%.2f "
               "count_allreduce_time_max=%.2f count_allreduce_time_mean=%.2f "
               "termination_rounds_rank0=%llu mpi_sends=%llu elements=%llu "
-              "elements_per_send=%.1f overflows=%llu credit_deferrals=%llu\n",
+              "elements_per_send=%.1f overflows=%llu credit_deferrals=%llu grants_sent=%llu\n",
               int(m_lockstep), total, times_min[2], times_max[2],
               (unsigned long long)m_count_exchanges, times_max[0], times_sum[0] / p,
               times_max[1], times_sum[1] / p, (unsigned long long)counters[4],
               (unsigned long long)counters_sum[0], (unsigned long long)counters_sum[1],
               counters_sum[0] ? double(counters_sum[1]) / counters_sum[0] : 0.0,
-              (unsigned long long)counters_sum[2], (unsigned long long)counters_sum[3]);
+              (unsigned long long)counters_sum[2], (unsigned long long)counters_sum[3],
+              (unsigned long long)counters_sum[5]);
     }
   }
 
