@@ -1,6 +1,8 @@
 // diag/progress: visitor_queue's mailbox interface on BriefKAsten's BufferedMessageQueue, flat
 // or with grid indirection (HAVOQGT_BRIEFKASTEN_GRID=1). HAVOQGT_BRIEFKASTEN_THRESHOLD sets the
-// aggregation threshold in bytes, HAVOQGT_BRIEFKASTEN_FLOW_CONTROL=0 turns flow control off;
+// aggregation threshold in bytes, HAVOQGT_BRIEFKASTEN_FLOW_CONTROL=0 turns flow control off,
+// HAVOQGT_BRIEFKASTEN_RECEIVER_BUDGET=B (buffers) switches it to credit on request, at most B
+// buffers outstanding per receiver over all senders (flat only);
 // HAVOQGT_BRIEFKASTEN_GLOBAL_THRESHOLD (bytes over all destinations) flushes on the total, as
 // YGM does, together with HAVOQGT_BRIEFKASTEN_FLUSH_STRATEGY (which buffer a global overflow
 // flushes: local, the destination posted to, BriefKAsten's default; global, all; largest).
@@ -111,6 +113,10 @@ class briefkasten_mailbox {
     if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_FLOW_CONTROL");
         env != nullptr && atoi(env) == 0) {
       config.num_credit_buffers = 0;
+    }
+    if (char const* env = getenv("HAVOQGT_BRIEFKASTEN_RECEIVER_BUDGET")) {
+      config.receiver_credit_budget = std::strtoull(env, nullptr, 10);
+      m_receiver_budget = config.receiver_credit_budget;
     }
     char const* grid = getenv("HAVOQGT_BRIEFKASTEN_GRID");
     if (grid != nullptr && atoi(grid) != 0) {
@@ -295,6 +301,35 @@ class briefkasten_mailbox {
     MPI_Reduce(times, times_sum, 4, MPI_DOUBLE, MPI_SUM, 0, m_comm);
     MPI_Reduce(times, times_min, 4, MPI_DOUBLE, MPI_MIN, 0, m_comm);
     if (m_lockstep) m_histogram.print(m_comm, "briefkasten");
+    if (m_receiver_budget > 0) {
+      // [requests sent, requests that waited for budget, peak outstanding credit in elements]
+      uint64_t budget[3] = {0, 0, 0};
+      with_queue([&](auto const& queue) {
+        auto const& q = [&]() -> auto const& {
+          if constexpr (requires { queue.queue(); }) {
+            return queue.queue();
+          } else {
+            return queue;
+          }
+        }();
+        if constexpr (requires { q.num_credit_requests_sent(); }) {
+          budget[0] = q.num_credit_requests_sent();
+          budget[1] = q.num_credit_requests_deferred();
+          budget[2] = q.peak_budget_outstanding();
+        }
+      });
+      uint64_t budget_sum[3];
+      uint64_t budget_max[3];
+      MPI_Reduce(budget, budget_sum, 3, MPI_UINT64_T, MPI_SUM, 0, m_comm);
+      MPI_Reduce(budget, budget_max, 3, MPI_UINT64_T, MPI_MAX, 0, m_comm);
+      if (m_rank == 0) {
+        fprintf(stderr,
+                "havoqgt-briefkasten-budget budget_buffers=%llu requests_sent=%llu "
+                "requests_deferred=%llu peak_outstanding_elements_max=%llu\n",
+                (unsigned long long)m_receiver_budget, (unsigned long long)budget_sum[0],
+                (unsigned long long)budget_sum[1], (unsigned long long)budget_max[2]);
+      }
+    }
     if (m_rank == 0) {
       double const p = m_size;
       fprintf(stderr,
@@ -366,6 +401,7 @@ class briefkasten_mailbox {
   double                            m_barrier_time   = 0.0;
   exchange_histogram                m_histogram;
   bool                              m_exchange_barrier = false;
+  std::size_t                       m_receiver_budget = 0;
   double                            m_allreduce_time = 0.0;
   uint64_t                          m_local_send  = 0;
   uint64_t                          m_local_bcast = 0;
