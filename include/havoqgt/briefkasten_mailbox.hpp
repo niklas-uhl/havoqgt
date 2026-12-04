@@ -27,6 +27,8 @@
 #include <kamping/types/unsafe/tuple.hpp>  // MPI type of the wire tuple
 #include <mpi.h>
 
+#include <havoqgt/exchange_histogram.hpp>
+
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -210,6 +212,7 @@ class briefkasten_mailbox {
     double const terminated = MPI_Wtime();
     MPI_Allreduce(&m_round_messages, &m_last_exchange_total, 1, MPI_UINT64_T, MPI_SUM, m_comm);
     m_exchange_time += terminated - start;
+    m_histogram.record(m_last_exchange_total, terminated - start);
     m_allreduce_time += MPI_Wtime() - terminated;
     ++m_count_exchanges;
     m_round_messages = 0;
@@ -257,6 +260,7 @@ class briefkasten_mailbox {
     MPI_Reduce(times, times_max, 4, MPI_DOUBLE, MPI_MAX, 0, m_comm);
     MPI_Reduce(times, times_sum, 4, MPI_DOUBLE, MPI_SUM, 0, m_comm);
     MPI_Reduce(times, times_min, 4, MPI_DOUBLE, MPI_MIN, 0, m_comm);
+    if (m_lockstep) m_histogram.print(m_comm, "briefkasten");
     if (m_rank == 0) {
       double const p = m_size;
       fprintf(stderr,
@@ -326,6 +330,7 @@ class briefkasten_mailbox {
   double                            m_first_idle     = -1.0;
   double                            m_exchange_time  = 0.0;
   double                            m_barrier_time   = 0.0;
+  exchange_histogram                m_histogram;
   bool                              m_exchange_barrier = false;
   double                            m_allreduce_time = 0.0;
   uint64_t                          m_local_send  = 0;

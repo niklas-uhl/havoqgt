@@ -11,6 +11,8 @@
 
 #include <ygm/comm.hpp>
 
+#include <havoqgt/exchange_histogram.hpp>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -132,6 +134,7 @@ class ygm_comm_mailbox {
     double xtimes_sum[3];
     MPI_Reduce(xtimes, xtimes_max, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(xtimes, xtimes_sum, 3, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    if (m_lockstep) m_histogram.print(MPI_COMM_WORLD, "ygm");
     uint64_t counts[4] = {stats.get_async_count(), stats.get_isend_count(),
                           stats.get_isend_bytes(), stats.get_iallreduce_count()};
     uint64_t counts_sum[4];
@@ -204,6 +207,7 @@ class ygm_comm_mailbox {
     double const quiet = MPI_Wtime();
     m_last_exchange_total = m_comm.all_reduce_sum(m_round_messages);
     m_exchange_time += quiet - start;
+    m_histogram.record(m_last_exchange_total, quiet - start);
     m_allreduce_time += MPI_Wtime() - quiet;
     ++m_count_exchanges;
     m_round_messages = 0;
@@ -226,6 +230,7 @@ class ygm_comm_mailbox {
   double                             m_first_idle          = -1.0;
   double                             m_exchange_time       = 0.0;
   double                             m_barrier_time        = 0.0;
+  exchange_histogram                 m_histogram;
   bool                               m_exchange_barrier    = false;
   double                             m_allreduce_time      = 0.0;
   bool                               m_print_stats         = false;
